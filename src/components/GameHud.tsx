@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { BIOMES, CULTIVATION_REALMS, ELEMENTS, NPCS } from '../game/catalog';
 import type { HudSnapshot } from '../game/engine';
+import { getWeatherVitalModifiers } from '../game/rules';
+import { formatShortTvKeyLabel } from '../game/tvRemote';
 import type {
   CharacterCustomization,
   Currencies,
@@ -8,6 +10,7 @@ import type {
   InventoryItem,
   PlayerVitals,
   SaveDataV1,
+  TvRemoteAction,
 } from '../game/types';
 import { LANDMARKS, WORLD_RADIUS } from '../game/worldMath';
 
@@ -22,8 +25,14 @@ interface GameHudProps {
   unreadMailCount: number;
   hudProfile: HudLayoutProfile;
   muted: boolean;
+  minimalHud?: boolean;
   buildActive: boolean;
   cameraMode: 'third_person' | 'free_orbit' | 'first_person';
+  tvMode?: boolean;
+  tvHudFocus?: boolean;
+  tvOverscanPadding?: number;
+  tvBindings?: Record<TvRemoteAction, string>;
+  onToggleTvHudFocus?: () => void;
   onAction: (
     action:
       | 'attack'
@@ -37,13 +46,19 @@ interface GameHudProps {
       | 'ultimate'
       | 'power'
       | 'interact'
-      | 'meditate',
+      | 'meditate'
+      | 'crouch'
+      | 'toggle_view'
+      | 'headlights'
+      | 'horn'
+      | 'exit_vehicle',
   ) => void;
   onUseHotbarSlot: (idx: number) => void;
   onSwapHands: () => void;
   onUpgradeNearbyBuilding: (buildingId: string) => void;
   onToggleMount: () => void;
   onCycleCameraMode: () => void;
+  onToggleMinimalHud?: () => void;
   onMobileMove: (x: number, y: number) => void;
   onMobileCameraDrag: (dx: number, dy: number) => void;
   onOpenBag: () => void;
@@ -70,14 +85,21 @@ export const GameHud: React.FC<GameHudProps> = ({
   unreadMailCount,
   hudProfile,
   muted,
+  minimalHud = false,
   buildActive,
   cameraMode,
+  tvMode = false,
+  tvHudFocus = false,
+  tvOverscanPadding = 14,
+  tvBindings,
+  onToggleTvHudFocus,
   onAction,
   onUseHotbarSlot,
   onSwapHands,
   onUpgradeNearbyBuilding,
   onToggleMount,
   onCycleCameraMode,
+  onToggleMinimalHud,
   onMobileMove,
   onMobileCameraDrag,
   onOpenBag,
@@ -92,6 +114,8 @@ export const GameHud: React.FC<GameHudProps> = ({
   onToggleMute,
   onPause,
 }) => {
+  const hudTabIndex = tvMode && tvHudFocus ? 0 : -1;
+  const tvPad = tvMode ? tvOverscanPadding : 0;
   const minimapRef = useRef<HTMLCanvasElement>(null);
   const [ghostHp, setGhostHp] = useState(hud.hp);
   const [showTouchPad, setShowTouchPad] = useState(false);
@@ -179,11 +203,112 @@ export const GameHud: React.FC<GameHudProps> = ({
   const skill3 = ELEMENTS[skillBar[2] ?? character.primaryElement];
   const hourStr = `${String(Math.floor(hud.timeOfDay)).padStart(2, '0')}:00`;
   const camBadge = cameraMode === 'first_person' ? '1st' : cameraMode === 'third_person' ? '3rd' : '360°';
+  const weatherMod = getWeatherVitalModifiers(hud.weather);
+  const weatherBadgeClass =
+    weatherMod.tone === 'buff'
+      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+      : weatherMod.tone === 'mixed'
+      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+      : 'bg-rose-500/20 border-rose-400/50 text-rose-200';
 
   const inCriticalVignette = hpPct < 34 || hud.combatAudioMode === 'critical';
   const vignetteAlpha = inCriticalVignette
     ? 0.26 + Math.max(0, hud.criticalPulse ?? 0) * 0.44
     : 0;
+
+  if (minimalHud) {
+    return (
+      <div className="fixed inset-0 z-10 pointer-events-none select-none">
+        {inCriticalVignette && (
+          <div
+            className="fixed inset-0 pointer-events-none"
+            style={{
+              boxShadow: `inset 0 0 110px rgba(220, 38, 38, ${vignetteAlpha.toFixed(2)})`,
+            }}
+          />
+        )}
+
+        <div className="fixed top-3 right-3 pointer-events-auto flex items-center gap-1.5 bg-[#080c16]/90 border border-[#e8c468]/30 rounded-xl px-2.5 py-1.5 shadow-xl">
+          <span className="font-mono-num text-[11px] text-rose-300 font-semibold">
+            HP {hud.hp}/{hud.maxHp}
+          </span>
+          <span className="text-slate-600">·</span>
+          <span className="text-[10px] text-slate-300">{weatherMod.label}</span>
+          {onToggleMinimalHud && (
+            <button
+              type="button"
+              tabIndex={hudTabIndex}
+              aria-label="Restore HUD"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleMinimalHud();
+              }}
+              className="ml-1 px-2 py-1 rounded bg-[#e8c468] hover:bg-[#f3d482] text-[#07090f] text-[10px] font-bold cursor-pointer"
+            >
+              Restore HUD
+            </button>
+          )}
+          <button
+            type="button"
+            tabIndex={hudTabIndex}
+            aria-label="Open Settings"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenSettings();
+            }}
+            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] cursor-pointer"
+          >
+            Gear
+          </button>
+          <button
+            type="button"
+            tabIndex={hudTabIndex}
+            aria-label="Pause Menu"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onPause();
+            }}
+            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] cursor-pointer"
+          >
+            Menu
+          </button>
+        </div>
+
+        {hud.lockedBoss && (
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 bg-[#080c16]/92 border border-rose-500/45 rounded-xl px-5 py-2 w-[min(380px,86vw)]">
+            <div className="flex items-center justify-between text-xs mb-1">
+              <span className="font-display font-bold text-rose-300">{hud.lockedBoss.name}</span>
+              <span className="font-mono-num text-slate-300">
+                {Math.round(hud.lockedBoss.hp)}/{hud.lockedBoss.maxHp}
+              </span>
+            </div>
+            <div className="h-2 rounded-full bg-slate-950 overflow-hidden">
+              <div
+                className="h-full bg-rose-500 transition-all duration-150"
+                style={{ width: `${(hud.lockedBoss.hp / hud.lockedBoss.maxHp) * 100}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {hud.nearbyPrompt && (
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 pointer-events-auto">
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onAction('interact');
+              }}
+              className="px-4 py-1.5 rounded-lg bg-[#e8c468] text-[#07090f] font-bold text-xs shadow-lg cursor-pointer"
+            >
+              [E] {hud.nearbyPrompt.label}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-10 pointer-events-none select-none">
@@ -199,7 +324,12 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* Projected 3D Autonomous NPC Overhead Speech Bubbles */}
       {hud.npcBubbles
-        ?.filter((b) => b.y >= 145)
+        ?.filter((b) => {
+          const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+          const inTopLeftVitals = b.x < 320 && b.y < 240;
+          const inTopRightMinimap = b.x > vw - 340 && b.y < 235;
+          return b.y >= 110 && !inTopLeftVitals && !inTopRightMinimap;
+        })
         .map((b) => (
           <div
             key={b.id}
@@ -233,7 +363,18 @@ export const GameHud: React.FC<GameHudProps> = ({
       ))}
 
       {/* TOP BAR CLUSTERS */}
-      <div className="fixed top-2 sm:top-4 inset-x-2 sm:inset-x-4 flex items-start justify-between gap-2 pointer-events-none">
+      <div
+        className="fixed top-2 sm:top-4 inset-x-2 sm:inset-x-4 flex items-start justify-between gap-2 pointer-events-none"
+        style={
+          tvMode
+            ? {
+                top: `${tvPad + 10}px`,
+                left: `${tvPad + 10}px`,
+                right: `${tvPad + 10}px`,
+              }
+            : undefined
+        }
+      >
         {/* TOP-LEFT: Vitals, Survival & Active Dual-Hand/Elytra Readout */}
         <div
           className="pointer-events-auto bg-[#080c16]/90 border border-[#e8c468]/25 rounded-xl p-2 sm:p-3 w-[176px] sm:w-64 shadow-lg shrink-0"
@@ -287,34 +428,39 @@ export const GameHud: React.FC<GameHudProps> = ({
             <span className="hidden sm:inline text-violet-300">{currencies.aetherShards ?? 0}s</span>
           </div>
 
-          {/* Active Power Buff & Battle State Badges */}
-          {(hud.awakeningActive || hud.aegisActive || hud.combatAudioMode !== 'calm') && (
-            <div className="flex flex-wrap items-center gap-1.5 mt-1">
-              {hud.combatAudioMode === 'critical' && (
-                <span
-                  className="px-1.5 py-0.5 rounded bg-rose-600/30 border border-rose-400 text-[9px] font-bold text-rose-200"
-                  style={{ opacity: 0.72 + (hud.criticalPulse ?? 0) * 0.28 }}
-                >
-                  CRITICAL
-                </span>
-              )}
-              {hud.combatAudioMode === 'combat' && (
-                <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-[9px] font-bold text-sky-200">
-                  COMBAT
-                </span>
-              )}
-              {hud.awakeningActive && (
-                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[9px] font-bold text-amber-300">
-                  OMEGA AURA
-                </span>
-              )}
-              {hud.aegisActive && (
-                <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 border border-yellow-400/50 text-[9px] font-bold text-yellow-200">
-                  AEGIS DOME
-                </span>
-              )}
-            </div>
-          )}
+          {/* Active Weather Vital Modifier + Power Buff & Battle State Badges */}
+          <div className="flex flex-wrap items-center gap-1 mt-1.5">
+            <span
+              data-testid="weather-vital-badge"
+              title={weatherMod.effectText}
+              className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold ${weatherBadgeClass}`}
+            >
+              {weatherMod.label} · {weatherMod.effectText}
+            </span>
+            {hud.combatAudioMode === 'critical' && (
+              <span
+                className="px-1.5 py-0.5 rounded bg-rose-600/30 border border-rose-400 text-[9px] font-bold text-rose-200"
+                style={{ opacity: 0.72 + (hud.criticalPulse ?? 0) * 0.28 }}
+              >
+                CRITICAL
+              </span>
+            )}
+            {hud.combatAudioMode === 'combat' && (
+              <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-[9px] font-bold text-sky-200">
+                COMBAT
+              </span>
+            )}
+            {hud.awakeningActive && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[9px] font-bold text-amber-300">
+                OMEGA AURA
+              </span>
+            )}
+            {hud.aegisActive && (
+              <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 border border-yellow-400/50 text-[9px] font-bold text-yellow-200">
+                AEGIS DOME
+              </span>
+            )}
+          </div>
 
           <div className="hidden sm:flex items-center justify-between gap-1 mt-1.5 pt-1 border-t border-slate-800/80 text-[10px] text-slate-300">
             <span className="truncate max-w-[95px]">
@@ -355,16 +501,26 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <div className="font-mono-num text-[10px] sm:text-[11px] text-slate-400">
                   {hourStr} · {hud.weather}
                 </div>
-                {(hud.isMounted !== 'none' || hud.isGliding) && (
+                {(hud.isMounted !== 'none' || hud.isGliding || hud.isSwimming || hud.isCrouching || hud.isSitting) && (
                   <div className="font-mono-num text-[10px] sm:text-[11px] text-[#38bdf8]">
-                    {hud.isGliding ? 'Elytra ' : ''}{hud.speed} km/h
+                    {hud.isGliding
+                      ? `Elytra ${hud.speed} km/h`
+                      : hud.isMounted !== 'none'
+                      ? `${hud.speed} km/h · ${hud.vehicleView === 'cockpit' ? 'Cockpit' : 'Ext'}`
+                      : hud.isDiving
+                      ? 'Diving'
+                      : hud.isSwimming
+                      ? `Swimming ${hud.speed} km/h`
+                      : hud.isSitting
+                      ? 'Seated'
+                      : 'Crouched'}
                   </div>
                 )}
               </div>
               <div className="grid grid-cols-3 gap-1">
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Open Backpack"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -376,7 +532,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Open Cultivation and Skills"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -388,7 +544,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Open Shop"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -400,7 +556,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Open World Map"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -412,7 +568,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Open Mailbox"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -428,7 +584,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Open Village AI and Farms"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -440,7 +596,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Toggle 360 Camera Mode"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -452,7 +608,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Open Settings"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -464,7 +620,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Open Oracle"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -476,7 +632,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label={muted ? 'Unmute Audio' : 'Mute Audio'}
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -488,7 +644,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </button>
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={hudTabIndex}
                   aria-label="Pause Menu"
                   onClick={(e) => {
                     e.currentTarget.blur();
@@ -498,6 +654,20 @@ export const GameHud: React.FC<GameHudProps> = ({
                 >
                   Menu
                 </button>
+                {onToggleMinimalHud && (
+                  <button
+                    type="button"
+                    tabIndex={hudTabIndex}
+                    aria-label="Minimize HUD"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onToggleMinimalHud();
+                    }}
+                    className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-[#e8c468] cursor-pointer"
+                  >
+                    Min
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -537,16 +707,67 @@ export const GameHud: React.FC<GameHudProps> = ({
       <div
         className="fixed bottom-3 left-1/2 -translate-x-1/2 pointer-events-auto flex flex-col items-center gap-1.5 max-w-[96vw]"
         style={{
+          bottom: tvMode ? `${tvPad + 12}px` : undefined,
           transform: `scale(${skillsStyle?.scale ?? 1})`,
           transformOrigin: 'bottom center',
           opacity: skillsStyle?.opacity ?? 1,
         }}
       >
         <div className="flex flex-wrap items-center justify-center gap-2">
+          {hud.isMounted !== 'none' && (
+            <div className="flex flex-wrap items-center gap-1.5 bg-[#080c16]/90 border border-[#38bdf8]/40 rounded-lg px-2.5 py-1 text-[11px] shadow-lg">
+              <button
+                type="button"
+                tabIndex={hudTabIndex}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onAction('toggle_view');
+                }}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 font-semibold cursor-pointer"
+              >
+                [Y] {hud.vehicleView === 'cockpit' ? 'Exterior' : 'Cockpit'}
+              </button>
+              <button
+                type="button"
+                tabIndex={hudTabIndex}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onAction('headlights');
+                }}
+                className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                  hud.headlightsOn ? 'bg-amber-400 text-[#07090f]' : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                [L] Lights
+              </button>
+              <button
+                type="button"
+                tabIndex={hudTabIndex}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onAction('horn');
+                }}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
+              >
+                [N] Horn
+              </button>
+              <button
+                type="button"
+                tabIndex={hudTabIndex}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onAction('exit_vehicle');
+                }}
+                className="px-2.5 py-0.5 rounded bg-[#e8c468] hover:bg-[#f3d482] text-[#07090f] font-bold cursor-pointer"
+              >
+                [E] Exit
+              </button>
+            </div>
+          )}
           {hud.nearbyPrompt && (
             <button
               type="button"
-              tabIndex={-1}
+              tabIndex={hudTabIndex}
               onClick={(e) => {
                 e.currentTarget.blur();
                 onAction('interact');
@@ -559,7 +780,7 @@ export const GameHud: React.FC<GameHudProps> = ({
           {hud.nearbyBuilding && hud.nearbyBuilding.tier < 3 && (
             <button
               type="button"
-              tabIndex={-1}
+              tabIndex={hudTabIndex}
               onClick={(e) => {
                 e.currentTarget.blur();
                 onUpgradeNearbyBuilding(hud.nearbyBuilding!.id);
@@ -577,7 +798,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             <button
               key={idx}
               type="button"
-              tabIndex={-1}
+              tabIndex={hudTabIndex}
               onClick={(e) => {
                 e.currentTarget.blur();
                 onUseHotbarSlot(idx);
@@ -601,10 +822,10 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
 
         {/* Combat & Skill Dock */}
-        <div className="bg-[#080c16]/90 border border-[#e8c468]/25 rounded-xl px-1.5 sm:px-3 py-1 sm:py-1.5 flex flex-nowrap overflow-x-auto items-center justify-start sm:justify-center gap-1 sm:gap-1.5 shadow-xl w-max max-w-[calc(100vw-16px)]">
+        <div className="bg-[#080c16]/90 border border-[#e8c468]/25 rounded-xl px-1.5 sm:px-3 py-1 sm:py-1.5 flex flex-wrap sm:flex-nowrap items-center justify-center gap-1 sm:gap-1.5 shadow-xl w-max max-w-[calc(100vw-12px)]">
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={hudTabIndex}
             onClick={(e) => {
               e.currentTarget.blur();
               onAction('attack');
@@ -617,7 +838,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={hudTabIndex}
             onClick={(e) => {
               e.currentTarget.blur();
               onAction('offhand');
@@ -633,7 +854,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={hudTabIndex}
             onClick={(e) => {
               e.currentTarget.blur();
               onSwapHands();
@@ -652,7 +873,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             <button
               key={s.key}
               type="button"
-              tabIndex={-1}
+              tabIndex={hudTabIndex}
               onClick={(e) => {
                 e.currentTarget.blur();
                 onAction(s.act);
@@ -673,7 +894,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={hudTabIndex}
             onClick={(e) => {
               e.currentTarget.blur();
               onAction('ultimate');
@@ -689,7 +910,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={hudTabIndex}
             onClick={(e) => {
               e.currentTarget.blur();
               onAction('power');
@@ -706,7 +927,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={hudTabIndex}
             onClick={(e) => {
               e.currentTarget.blur();
               onAction('meditate');
@@ -723,12 +944,29 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={hudTabIndex}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onAction('crouch');
+            }}
+            className={`px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-lg text-left cursor-pointer border shrink-0 ${
+              hud.isCrouching
+                ? 'bg-emerald-700 border-emerald-400 text-white'
+                : 'bg-slate-800/80 border-slate-700 text-slate-200'
+            }`}
+          >
+            <div className="text-[9px] font-mono-num">[Z]</div>
+            <div className="text-[10px] font-medium">Crouch</div>
+          </button>
+
+          <button
+            type="button"
+            tabIndex={hudTabIndex}
             onClick={(e) => {
               e.currentTarget.blur();
               onToggleMount();
             }}
-            className={`px-2 py-1.5 rounded-lg text-left cursor-pointer border hidden sm:block shrink-0 ${
+            className={`px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-lg text-left cursor-pointer border shrink-0 ${
               hud.isMounted !== 'none'
                 ? 'bg-[#e8c468] border-[#e8c468] text-[#07090f]'
                 : 'bg-slate-800/80 border-slate-700 text-slate-200'
@@ -740,12 +978,12 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <button
             type="button"
-            tabIndex={-1}
+            tabIndex={hudTabIndex}
             onClick={(e) => {
               e.currentTarget.blur();
               onOpenBuilding();
             }}
-            className={`px-2 py-1.5 rounded-lg text-left cursor-pointer border hidden sm:block shrink-0 ${
+            className={`px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-lg text-left cursor-pointer border shrink-0 ${
               buildActive
                 ? 'bg-emerald-600 border-emerald-400 text-white'
                 : 'bg-slate-800/80 border-slate-700 text-slate-200'
@@ -756,6 +994,46 @@ export const GameHud: React.FC<GameHudProps> = ({
           </button>
         </div>
       </div>
+
+      {/* TV REMOTE CONTROL GUIDE & HUD CURSOR TOGGLE */}
+      {tvMode && (
+        <div
+          data-testid="tv-remote-hud-bar"
+          className="fixed left-3 bottom-3 pointer-events-auto bg-[#080c16]/92 border border-[#e8c468]/45 rounded-xl px-2.5 py-2 flex flex-col gap-1.5 shadow-xl max-w-[240px]"
+          style={{ left: `${tvPad + 10}px`, bottom: `${tvPad + 12}px` }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#e8c468]">
+              TV Remote
+            </span>
+            {onToggleTvHudFocus && (
+              <button
+                type="button"
+                tabIndex={0}
+                onClick={() => onToggleTvHudFocus()}
+                className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer border ${
+                  tvHudFocus
+                    ? 'bg-[#e8c468] text-[#07090f] border-[#e8c468]'
+                    : 'bg-slate-800 text-sky-300 border-sky-500/40'
+                }`}
+              >
+                {tvHudFocus ? 'HUD Cursor: ON' : 'HUD Cursor: OFF'}
+              </button>
+            )}
+          </div>
+          <div className="text-[10px] text-slate-300 leading-snug">
+            {tvHudFocus ? (
+              <span>D-Pad selects HUD buttons · OK clicks · Back returns</span>
+            ) : (
+              <span>
+                D-Pad Move/Turn · Hit: {formatShortTvKeyLabel(tvBindings?.attack ?? 'Enter')} ·
+                Jump: {formatShortTvKeyLabel(tvBindings?.jump ?? 'ChannelUp')} ·
+                Cursor: {formatShortTvKeyLabel(tvBindings?.hud_focus ?? 'ColorF1Green')}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* MOBILE / TOUCH VIRTUAL CONTROLS */}
       {showTouchPad && (

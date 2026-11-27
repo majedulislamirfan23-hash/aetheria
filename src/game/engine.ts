@@ -7,6 +7,8 @@ import {
   MOUNTS_CATALOG,
   NPCS,
   WEAPONS,
+  WORLD_PROP_INTERACTABLES,
+  createDefaultWorldVehicles,
 } from './catalog';
 import { gameAudio, type CombatAudioMode } from './audio';
 import {
@@ -18,7 +20,11 @@ import {
   buildNpcRig,
   buildOffHandItemMesh,
   buildPetMesh,
+  buildRiverDockMesh,
+  buildSuspensionBridgeMesh,
+  buildVillageHouseMesh,
   buildWeaponMesh,
+  buildWorldInteractablePropMesh,
   HeroRig,
 } from './models';
 import {
@@ -45,17 +51,33 @@ import type {
   MountVehicleType,
   PetType,
   PlacedBuilding,
+  PlayerPoseState,
   PlayerVitals,
   SaveDataV1,
+  VehicleViewMode,
   WeatherType,
+  WorldPropInteractable,
+  WorldVehicleState,
 } from './types';
 import {
+  evaluateWaterLocomotion,
+  getVehiclePhysicsSpec,
+  normalizeAngle,
+  resolveNearestInteractable,
+  stepAircraft,
+  stepGroundVehicle,
+  stepWatercraft,
+  type InteractableCandidate,
+} from './vehiclePhysics';
+import {
   FLOATING_ISLANDS,
-  getBiomeAt,
-  getSupportHeightAt,
-  groundHeightAt,
   WATER_LEVEL,
   WORLD_RADIUS,
+  getBiomeAt,
+  getSupportHeightAt,
+  getSurfaceMaterialAt,
+  groundHeightAt,
+  waterDepthAt,
 } from './worldMath';
 
 // Pre-allocated scratch math objects (zero GC in render loop)
@@ -106,7 +128,18 @@ export interface HudSnapshot {
   isGliding: boolean;
   hasElytra: boolean;
   isMounted: MountVehicleType;
-  nearbyPrompt: { kind: 'npc' | 'node' | 'boss' | 'farm'; id: string; label: string } | null;
+  poseState: PlayerPoseState;
+  vehicleView: VehicleViewMode;
+  isSwimming: boolean;
+  isDiving: boolean;
+  isCrouching: boolean;
+  isSitting: boolean;
+  headlightsOn: boolean;
+  nearbyPrompt: {
+    kind: 'npc' | 'node' | 'boss' | 'farm' | 'vehicle' | 'door' | 'chair' | 'bed';
+    id: string;
+    label: string;
+  } | null;
   nearbyBuilding: { id: string; kind: BuildingPieceKind; tier: number } | null;
   lockedBoss: { name: string; hp: number; maxHp: number; phase: number } | null;
   cooldowns: [number, number, number, number];
@@ -143,6 +176,8 @@ export interface EngineCallbacks {
   onBiomeDiscovered: (biome: BiomeId) => void;
   onPlaceBuilding: (piece: PlacedBuilding) => void;
   onUseOffHandConsumable?: () => void;
+  onMountChanged?: (mount: MountVehicleType) => void;
+  onRestAdvanceTime?: (hours: number, healPct: number) => void;
 }
 
 interface ResourceNode {
@@ -224,11 +259,19 @@ export class AetheriaEngine {
   private hemiLight!: THREE.HemisphereLight;
   private waterMesh!: THREE.Mesh;
   private terrainMesh!: THREE.Mesh;
+  private grassInstanced: THREE.InstancedMesh | null = null;
+  private cloudInstanced: THREE.InstancedMesh | null = null;
+  private shaderTimeUniform = { value: 0 };
+  private shaderWindUniform = { value: 1.0 };
+  private cloudData: { x: number; y: number; z: number; sx: number; sy: number; sz: number; speed: number }[] = [];
 
   private heroRig!: HeroRig;
   private mountGroup: THREE.Group | null = null;
+  private worldVehicles: { state: WorldVehicleState; mesh: THREE.Group }[] = [];
+  private activeWorldVehicleId: string | null = null;
+  private worldProps: { prop: WorldPropInteractable; mesh: THREE.Group }[] = [];
   private petMesh: THREE.Group | null = null;
-  private npcMeshes = new Map<string, { mesh: THREE.Group; baseX: number; baseZ: number; phase: number }>();
+  private npcMeshes = new Map<string, { mesh: THREE.Group; baseX: number; baseZ: number; phase: number; yaw: number }>();
   private buildingMeshes = new Map<string, THREE.Group>();
   private buildingTiers = new Map<string, number>();
   private buildingsData: PlacedBuilding[] = [];
@@ -296,8 +339,29 @@ export class AetheriaEngine {
   private vy = 0;
   private vz = 0;
   private playerYaw = Math.PI;
+  private prevPlayerYaw = Math.PI;
   private grounded = true;
   private isGliding = false;
+  private isCrouching = false;
+  private isSitting = false;
+  private sitSeatPos: { x: number; y: number; z: number; yaw: number } | null = null;
+  private sleepTimer = 0;
+  private consumeAnimTimer = 0;
+  private knockbackTimer = 0;
+  private landTimer = 0;
+  private wasSwimming = false;
+  private isSwimming = false;
+  private isDiving = false;
+  private poseState: PlayerPoseState = 'idle';
+  private vehicleView: VehicleViewMode = 'exterior';
+  private vehicleSpeed = 0;
+  private vehicleSteer = 0;
+  private vehiclePitch = 0;
+  private vehicleRoll = 0;
+  private vehicleHeadlights = false;
+  private wheelSpin = 0;
+  private blinkTimer = 2.6;
+  private lightningFlash = 0;
   private coyoteTimer = 0;
   private jumpBuffer = 0;
   private attackBuffer = 0;
@@ -342,6 +406,7 @@ export class AetheriaEngine {
   // Input hub
   private heldKeys = new Set<string>();
   private justPressed = new Set<string>();
+  private tvHudFocusLock = false;
   private mobileMove = { x: 0, y: 0 };
   private isDraggingCamera = false;
   private dragButton = -1;
@@ -423,8 +488,8 @@ export class AetheriaEngine {
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#132238');
-    this.scene.fog = new THREE.FogExp2('#132238', 0.0068);
+    this.scene.background = new THREE.Color('#7db4d8');
+    this.scene.fog = new THREE.FogExp2('#7db4d8', 0.0044);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -522,22 +587,169 @@ export class AetheriaEngine {
     this.scene.add(this.terrainMesh);
     this.interactables.push(this.terrainMesh);
 
-    // 2. Water Plane (Rivers & Frozen/Volcanic Channels) with ripple bump map
-    const waterGeo = new THREE.PlaneGeometry(size, size, 32, 32);
+    // 2. GLSL Animated Water Plane (Rivers & Lakes) with multi-wave vertex displacement + ripple bump
+    const waterGeo = new THREE.PlaneGeometry(size, size, 64, 64);
     waterGeo.rotateX(-Math.PI / 2);
     const waterMat = new THREE.MeshPhysicalMaterial({
       color: 0x0e7490,
       bumpMap: this.textures.waterBump,
-      bumpScale: 0.14,
+      bumpScale: 0.16,
       roughness: 0.12,
       metalness: 0.22,
       transparent: true,
-      opacity: 0.8,
+      opacity: 0.82,
       clearcoat: 1.0,
     });
+    const timeUniform = this.shaderTimeUniform;
+    waterMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = timeUniform;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+uniform float uTime;`,
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+float w1 = sin(position.x * 0.28 + uTime * 1.9) * cos(position.z * 0.24 - uTime * 1.4) * 0.08;
+float w2 = sin((position.x + position.z) * 0.55 + uTime * 2.6) * 0.035;
+transformed.y += w1 + w2;`,
+        );
+    };
     this.waterMesh = new THREE.Mesh(waterGeo, waterMat);
     this.waterMesh.position.y = WATER_LEVEL;
     this.scene.add(this.waterMesh);
+
+    // 2b. Canyon Suspension Bridge over South River + River Timber Dock + Frostfall Cliff Waterfall
+    const bridge = buildSuspensionBridgeMesh(this.textures.woodMap, this.textures.stoneMap, this.textures.metalMap);
+    this.scene.add(bridge);
+    this.interactables.push(bridge);
+
+    const dock = buildRiverDockMesh(this.textures.woodMap);
+    this.scene.add(dock);
+    this.interactables.push(dock);
+
+    // Frostfall Glacial Cliff Waterfall Cascade
+    const waterfallMat = new THREE.MeshBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.65,
+      side: THREE.DoubleSide,
+    });
+    const waterfallMesh = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 11.5), waterfallMat);
+    waterfallMesh.position.set(-54, 4.2, -32);
+    waterfallMesh.rotation.y = 0.65;
+    this.scene.add(waterfallMesh);
+
+    // 2c. Multi-Height Wind-Swaying Grass InstancedMesh (budgeted cleanly for GPU vs SwiftShader)
+    const grassCount = this.isSoftwareGl ? 1100 : 3800;
+    const bladeGeo = new THREE.ConeGeometry(0.11, 0.72, 3);
+    bladeGeo.translate(0, 0.36, 0);
+    const bladeMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.85,
+      metalness: 0.02,
+    });
+    const windUniform = this.shaderWindUniform;
+    bladeMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = timeUniform;
+      shader.uniforms.uWind = windUniform;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+uniform float uTime;
+uniform float uWind;`,
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+float hNorm = clamp(position.y / 0.72, 0.0, 1.0);
+vec4 instPos = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+float sway = sin(uTime * 2.4 + instPos.x * 0.45 + instPos.z * 0.38) * 0.16 * uWind;
+transformed.x += sway * hNorm * hNorm;
+transformed.z += cos(uTime * 1.9 + instPos.z * 0.5) * 0.08 * uWind * hNorm * hNorm;`,
+        );
+    };
+    this.grassInstanced = new THREE.InstancedMesh(bladeGeo, bladeMat, grassCount);
+    this.grassInstanced.receiveShadow = false;
+    let gPlaced = 0;
+    for (let i = 0; i < grassCount * 2 && gPlaced < grassCount; i++) {
+      const angle = i * 2.399963;
+      const rad = 12 + Math.sqrt((i % grassCount) / grassCount) * (WORLD_RADIUS - 28);
+      const gx = Math.cos(angle) * rad + Math.sin(i * 1.7) * 1.4;
+      const gz = Math.sin(angle) * rad + Math.cos(i * 1.3) * 1.4;
+      const gy = groundHeightAt(gx, gz);
+      if (gy < WATER_LEVEL + 0.35) continue;
+      if (Math.abs(gx) < 4.5 && Math.abs(gz) < 45) continue;
+      const gBiome = getBiomeAt(gx, gz);
+      if (gBiome === 'frostfall' || gBiome === 'abyssal' || gBiome === 'ember') continue;
+      const sXZ = 0.75 + (i % 5) * 0.14;
+      const sY = 0.68 + (i % 7) * 0.16;
+      _scale.set(sXZ, sY, sXZ);
+      _quat.setFromAxisAngle(_v1.set(0, 1, 0), (i * 0.85) % (Math.PI * 2));
+      _mat4.compose(_v2.set(gx, gy - 0.04, gz), _quat, _scale);
+      this.grassInstanced.setMatrixAt(gPlaced, _mat4);
+      _color.set(i % 3 === 0 ? '#4d7c0f' : i % 3 === 1 ? '#15803d' : '#65a30d');
+      this.grassInstanced.setColorAt(gPlaced, _color);
+      gPlaced++;
+    }
+    this.grassInstanced.count = gPlaced;
+    this.grassInstanced.instanceMatrix.needsUpdate = true;
+    if (this.grassInstanced.instanceColor) this.grassInstanced.instanceColor.needsUpdate = true;
+    this.scene.add(this.grassInstanced);
+
+    // 2d. Drifting Translucent Sky Clouds
+    const cloudCount = 26;
+    const cloudGeo = new THREE.DodecahedronGeometry(3.5, 1);
+    const cloudMat = new THREE.MeshStandardMaterial({
+      color: 0xf8fafc,
+      roughness: 0.95,
+      metalness: 0,
+      transparent: true,
+      opacity: 0.62,
+    });
+    this.cloudInstanced = new THREE.InstancedMesh(cloudGeo, cloudMat, cloudCount);
+    this.cloudInstanced.frustumCulled = false;
+    for (let i = 0; i < cloudCount; i++) {
+      const a = (i / cloudCount) * Math.PI * 2;
+      const r = 28 + (i % 5) * 24;
+      this.cloudData.push({
+        x: Math.cos(a) * r,
+        y: 42 + (i % 4) * 4.5,
+        z: Math.sin(a) * r,
+        sx: 2.2 + (i % 3) * 1.1,
+        sy: 0.55 + (i % 2) * 0.25,
+        sz: 1.4 + (i % 4) * 0.6,
+        speed: 0.9 + (i % 3) * 0.45,
+      });
+    }
+    this.scene.add(this.cloudInstanced);
+
+    // 2e. Physical World Parked Vehicles (SUV, Coupe, Motorcycle, Jet Aircraft, Speedboat)
+    this.worldVehicles = createDefaultWorldVehicles().map((st) => {
+      const mesh = buildMountVehicleRig(st.kind, this.textures.contactShadow);
+      mesh.position.set(st.x, st.y, st.z);
+      mesh.rotation.y = st.yaw;
+      this.scene.add(mesh);
+      return { state: st, mesh };
+    });
+
+    // 2f. Interactive Village Doors, Benches/Chairs, and Rest Bed
+    this.worldProps = WORLD_PROP_INTERACTABLES.map((prop) => {
+      const mesh = buildWorldInteractablePropMesh(
+        prop.kind === 'door' ? 'door' : prop.kind === 'bed' ? 'bed' : 'chair',
+        this.textures.woodMap,
+        this.textures.stoneMap,
+      );
+      const y = prop.kind === 'chair' && prop.id.includes('dock') ? prop.y : groundHeightAt(prop.x, prop.z);
+      const pCopy = { ...prop, y };
+      mesh.position.set(pCopy.x, pCopy.y, pCopy.z);
+      mesh.rotation.y = pCopy.yaw;
+      this.scene.add(mesh);
+      return { prop: pCopy, mesh };
+    });
 
     // 3. Tall Spawn Vista Landmark: Verdant Sanctum Obelisk & Village Pavilions
     const stoneMat = new THREE.MeshStandardMaterial({
@@ -635,6 +847,103 @@ export class AetheriaEngine {
     buildPavilion(15, 7, 0x7c2d12);    // Blacksmith Forge
     buildPavilion(-15, 7, 0x065f46);   // Merchant Stall
 
+    // 3b. Full Village Timber-and-Stone Houses, Tavern & Riverside Outposts
+    const housePlacements: { x: number; z: number; yaw: number; roof: number; twoStory?: boolean }[] = [
+      { x: -24, z: -24, yaw: 0.45, roof: 0x7c2d12, twoStory: true },   // Sanctum Hearth Tavern
+      { x: 24, z: -4, yaw: -Math.PI * 0.5, roof: 0x1e3a8a, twoStory: true }, // Armorer Hall
+      { x: -27, z: 4, yaw: Math.PI * 0.48, roof: 0x065f46 },           // Herbalist Cottage
+      { x: 26, z: 18, yaw: -Math.PI * 0.72, roof: 0x581c87 },          // Riverside Outpost
+      { x: -25, z: 22, yaw: 0.28, roof: 0x854d0e },                    // Ranger Lodge
+      { x: 18, z: -22, yaw: -0.6, roof: 0x334155 },                    // Mason Guildhouse
+    ];
+    housePlacements.forEach((hp) => {
+      const house = buildVillageHouseMesh(
+        hp.roof,
+        this.textures.woodMap,
+        this.textures.stoneMap,
+        Boolean(hp.twoStory),
+      );
+      house.position.set(hp.x, groundHeightAt(hp.x, hp.z) - 0.1, hp.z);
+      house.rotation.y = hp.yaw;
+      this.scene.add(house);
+      this.interactables.push(house);
+    });
+
+    // 3c. Alpine Mountain Peaks & Jagged Rock Spires along Valley Ridges & Waterfalls
+    const mountainGeo = new THREE.ConeGeometry(7.5, 19, 6);
+    mountainGeo.translate(0, 8.5, 0);
+    const mountainMat = new THREE.MeshStandardMaterial({
+      map: this.textures.stoneMap,
+      bumpMap: this.textures.stoneBump,
+      bumpScale: 0.25,
+      color: 0xffffff,
+      roughness: 0.86,
+      metalness: 0.06,
+    });
+    const mountainCoords: { x: number; z: number; sx: number; sy: number; tint: string }[] = [
+      { x: -72, z: -84, sx: 1.8, sy: 1.5, tint: '#94a3b8' },
+      { x: -94, z: -64, sx: 2.1, sy: 1.7, tint: '#cbd5e1' },
+      { x: -58, z: -38, sx: 1.25, sy: 1.15, tint: '#64748b' },
+      { x: 88, z: -72, sx: 1.9, sy: 1.45, tint: '#57534e' },
+      { x: 64, z: -86, sx: 1.6, sy: 1.3, tint: '#78350f' },
+      { x: 102, z: -28, sx: 1.75, sy: 1.35, tint: '#475569' },
+      { x: -98, z: 12, sx: 1.8, sy: 1.3, tint: '#64748b' },
+      { x: -82, z: 74, sx: 2.0, sy: 1.4, tint: '#334155' },
+      { x: 84, z: 72, sx: 2.0, sy: 1.5, tint: '#334155' },
+      { x: 42, z: -102, sx: 1.5, sy: 1.35, tint: '#cbd5e1' },
+      { x: -42, z: -104, sx: 1.65, sy: 1.45, tint: '#e2e8f0' },
+      { x: 112, z: 24, sx: 1.85, sy: 1.4, tint: '#475569' },
+    ];
+    const mountainInst = new THREE.InstancedMesh(mountainGeo, mountainMat, mountainCoords.length);
+    mountainCoords.forEach((mc, idx) => {
+      const y = groundHeightAt(mc.x, mc.z) - 1.2;
+      _scale.set(mc.sx, mc.sy, mc.sx);
+      _quat.setFromAxisAngle(_v1.set(0, 1, 0), idx * 0.9);
+      _mat4.compose(_v2.set(mc.x, y, mc.z), _quat, _scale);
+      mountainInst.setMatrixAt(idx, _mat4);
+      _color.set(mc.tint);
+      mountainInst.setColorAt(idx, _color);
+    });
+    mountainInst.instanceMatrix.needsUpdate = true;
+    if (mountainInst.instanceColor) mountainInst.instanceColor.needsUpdate = true;
+    mountainInst.computeBoundingSphere();
+    this.scene.add(mountainInst);
+
+    // 3d. River Shoreline Foam & Mossy River Boulders along Southern Riverbank
+    const foamGeo = new THREE.RingGeometry(0.45, 0.92, 16);
+    foamGeo.rotateX(-Math.PI / 2);
+    const foamMat = new THREE.MeshBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+    });
+    const foamCount = 26;
+    const foamInst = new THREE.InstancedMesh(foamGeo, foamMat, foamCount);
+    const boulderGeo = new THREE.DodecahedronGeometry(0.7, 0);
+    const boulderMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.85 });
+    const boulderInst = new THREE.InstancedMesh(boulderGeo, boulderMat, 24);
+    for (let i = 0; i < foamCount; i++) {
+      const rx = -55 + i * 4.4;
+      const rz = 28 + Math.sin(rx * 0.06) * 8 + (i % 2 === 0 ? -3.8 : 3.8);
+      _scale.set(1.2 + (i % 3) * 0.45, 1, 0.9 + (i % 2) * 0.35);
+      _quat.identity();
+      _mat4.compose(_v2.set(rx, WATER_LEVEL + 0.04, rz), _quat, _scale);
+      foamInst.setMatrixAt(i, _mat4);
+    }
+    for (let i = 0; i < 24; i++) {
+      const bx = -58 + i * 5.1;
+      const bz = 28 + Math.sin(bx * 0.06) * 8 + (i % 2 === 0 ? -6.2 : 6.2);
+      const by = groundHeightAt(bx, bz);
+      _scale.set(0.8 + (i % 4) * 0.35, 0.65 + (i % 3) * 0.25, 0.9 + (i % 2) * 0.4);
+      _quat.setFromAxisAngle(_v1.set(0, 1, 0), i * 1.1);
+      _mat4.compose(_v2.set(bx, by + 0.1, bz), _quat, _scale);
+      boulderInst.setMatrixAt(i, _mat4);
+    }
+    foamInst.instanceMatrix.needsUpdate = true;
+    boulderInst.instanceMatrix.needsUpdate = true;
+    this.scene.add(foamInst, boulderInst);
+
     // 4. Floating Celestial Islands with tapered rocky undersides + Ascension Stair/Bridge Pillars
     FLOATING_ISLANDS.forEach((isl) => {
       const g = new THREE.Group();
@@ -680,18 +989,21 @@ export class AetheriaEngine {
 
     // 5. Instanced Trees & Rocks (high density, single draw call per part)
     const treePositions: { x: number; y: number; z: number; s: number; biome: BiomeId }[] = [];
-    for (let i = 0; i < 160; i++) {
+    const totalTreeCandidates = this.isSoftwareGl ? 210 : 300;
+    for (let i = 0; i < totalTreeCandidates; i++) {
       const angle = i * 2.39996;
-      const r = 24 + ((i * 19.7) % (WORLD_RADIUS - 32));
+      const r = 23 + ((i * 17.3) % (WORLD_RADIUS - 30));
       const x = Math.cos(angle) * r;
       const z = Math.sin(angle) * r;
       const y = groundHeightAt(x, z);
-      if (y < WATER_LEVEL + 0.4) continue;
-      if (Math.abs(x) < 5 && Math.abs(z) < 75) continue; // Keep north/south road clear
-      if (Math.hypot(x, z - 90) < 22) continue; // Keep Abyssal Boss Arena clear
+      if (y < WATER_LEVEL + 0.45) continue;
+      if (Math.abs(x) < 6 && Math.abs(z) < 75) continue; // Keep north/south road clear
+      if (Math.hypot(x, z - 90) < 23) continue; // Keep Abyssal Boss Arena clear
+      // Avoid clipping into placed village houses/pavilions
+      if (Math.hypot(x, z) < 31 && Math.abs(x) > 10) continue;
       const biome = getBiomeAt(x, z);
       if (biome === 'ember' && i % 3 !== 0) continue;
-      treePositions.push({ x, y, z, s: 0.85 + (i % 7) * 0.05, biome });
+      treePositions.push({ x, y, z, s: 0.88 + (i % 8) * 0.065, biome });
     }
 
     if (treePositions.length > 0) {
@@ -724,6 +1036,8 @@ export class AetheriaEngine {
             ? '#7c2d12'
             : tp.biome === 'abyssal'
             ? '#4c1d95'
+            : idx % 7 === 0
+            ? '#f472b6'
             : idx % 2 === 0
             ? '#166534'
             : '#228b22';
@@ -854,11 +1168,12 @@ export class AetheriaEngine {
     const mainWType = this.equipped?.weapon?.stats?.weaponType ?? this.character.weaponType;
     this.heroRig.weaponMount.add(buildWeaponMesh(mainWType, '#38bdf8', this.textures));
 
-    // Off-hand mesh (shield, blade, lantern, pistol, tool)
+    // Off-hand mesh (shield, blade, lantern, pistol, tool) + back shield display
     while (this.heroRig.offHandMount.children.length > 0) {
       this.heroRig.offHandMount.remove(this.heroRig.offHandMount.children[0]);
     }
     const offItem = this.equipped?.offHand;
+    this.heroRig.backShield.visible = offItem?.category === 'shield' && !this.isBlocking;
     if (offItem) {
       let kind: 'shield' | 'blade' | 'lantern' | 'pistol' | 'tool' = 'blade';
       if (offItem.category === 'shield') kind = 'shield';
@@ -875,7 +1190,7 @@ export class AetheriaEngine {
       const y = groundHeightAt(npc.x, npc.z);
       rig.position.set(npc.x, y, npc.z);
       this.scene.add(rig);
-      this.npcMeshes.set(npc.id, { mesh: rig, baseX: npc.x, baseZ: npc.z, phase: idx * 1.4 });
+      this.npcMeshes.set(npc.id, { mesh: rig, baseX: npc.x, baseZ: npc.z, phase: idx * 1.4, yaw: 0 });
     });
   }
 
@@ -1064,8 +1379,17 @@ export class AetheriaEngine {
     }
   };
 
+  public setTvHudFocusLock(locked: boolean) {
+    this.tvHudFocusLock = locked;
+    if (locked) {
+      this.heldKeys.clear();
+      this.justPressed.clear();
+    }
+  }
+
   private onKeyDown = (e: KeyboardEvent) => {
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
+    if (this.tvHudFocusLock) return;
     if (!this.heldKeys.has(e.code)) {
       this.justPressed.add(e.code);
     }
@@ -1220,7 +1544,7 @@ export class AetheriaEngine {
   }
 
   private applySettings(s: GameSettings) {
-    gameAudio.setSettings(s.muted, s.soundVolume, s.musicVolume);
+    gameAudio.setSettings(s.muted, s.soundVolume, s.musicVolume, s.ambientVolume ?? 0.55);
     this.renderer.toneMappingExposure = s.exposure ?? 1.1;
     if (!this.isSoftwareGl) {
       const presetScale =
@@ -1229,20 +1553,126 @@ export class AetheriaEngine {
       this.renderer.shadowMap.enabled = s.shadowsEnabled && s.graphicsPreset !== 'low';
       this.sunLight.castShadow = this.renderer.shadowMap.enabled;
     }
+    if (this.grassInstanced) {
+      const maxCap = this.isSoftwareGl ? 1100 : 3800;
+      const densityRatio = s.grassDensity === 'low' ? 0.35 : s.grassDensity === 'medium' ? 0.65 : 1.0;
+      this.grassInstanced.count = Math.min(maxCap, Math.floor(maxCap * densityRatio));
+    }
     this.camera.far = Math.max(120, s.viewDistance * 1.8);
     this.camera.updateProjectionMatrix();
   }
 
   public setMount(mount: MountVehicleType) {
+    // If disembarking a world-parked vehicle, leave it neatly parked where player is!
+    if (this.activeWorldVehicleId && mount === 'none') {
+      const entry = this.worldVehicles.find((v) => v.state.id === this.activeWorldVehicleId);
+      if (entry) {
+        entry.state.occupant = 'none';
+        entry.state.speed = 0;
+        entry.mesh.visible = true;
+      }
+      this.activeWorldVehicleId = null;
+    }
     this.activeMount = mount;
+    this.vehicleSpeed = 0;
+    this.vehicleSteer = 0;
+    this.vehiclePitch = 0;
+    this.vehicleRoll = 0;
+    if (mount === 'none') {
+      this.vehicleView = 'exterior';
+      this.heroRig.root.visible = true;
+    }
     if (this.mountGroup) {
       this.scene.remove(this.mountGroup);
       this.mountGroup = null;
     }
     if (mount !== 'none') {
+      this.isSitting = false;
+      this.isCrouching = false;
+      this.sitSeatPos = null;
       this.mountGroup = buildMountVehicleRig(mount, this.textures.contactShadow);
       this.scene.add(this.mountGroup);
     }
+  }
+
+  public exitCurrentVehicleOrMount() {
+    if (this.activeMount === 'none') return;
+    const prevMount = this.activeMount;
+    const exitYaw = this.playerYaw;
+    // Step out cleanly to the left side of the vehicle
+    const sideX = this.px - Math.cos(exitYaw) * 2.1;
+    const sideZ = this.pz + Math.sin(exitYaw) * 2.1;
+    if (this.activeWorldVehicleId) {
+      const entry = this.worldVehicles.find((v) => v.state.id === this.activeWorldVehicleId);
+      if (entry) {
+        entry.state.x = this.px;
+        entry.state.y = this.py;
+        entry.state.z = this.pz;
+        entry.state.yaw = this.playerYaw;
+        entry.state.speed = 0;
+        entry.state.occupant = 'none';
+        entry.state.doorOpen = 1.0;
+        entry.mesh.position.set(this.px, this.py, this.pz);
+        entry.mesh.rotation.set(0, this.playerYaw, 0);
+        entry.mesh.visible = true;
+      }
+      this.activeWorldVehicleId = null;
+    }
+    this.setMount('none');
+    this.px = sideX;
+    this.pz = sideZ;
+    this.py = Math.max(WATER_LEVEL - 0.6, getSupportHeightAt(sideX, this.py + 1.5, sideZ));
+    this.vx = 0;
+    this.vz = 0;
+    this.vy = 0;
+    if (prevMount === 'storm_jet' || prevMount === 'omega_suv_4x4' || prevMount === 'omega_m4_coupe') {
+      gameAudio.playVehicleDoor();
+    }
+    this.callbacks.onMountChanged?.('none');
+  }
+
+  public toggleVehicleView() {
+    if (this.activeMount === 'none') return;
+    this.vehicleView = this.vehicleView === 'exterior' ? 'cockpit' : 'exterior';
+  }
+
+  public toggleVehicleHeadlights() {
+    this.vehicleHeadlights = !this.vehicleHeadlights;
+    gameAudio.playPickup();
+  }
+
+  public honkVehicle() {
+    if (this.activeMount !== 'none') {
+      gameAudio.playHorn();
+    }
+  }
+
+  public toggleCrouch() {
+    if (this.activeMount !== 'none' || this.isSwimming) return;
+    this.isSitting = false;
+    this.sitSeatPos = null;
+    this.isCrouching = !this.isCrouching;
+  }
+
+  public playConsumeAnimation() {
+    this.consumeAnimTimer = 0.75;
+    this.emitParticles(this.px, this.py + 1.35, this.pz, '#34d399', 10, 3.2);
+  }
+
+  public respawnAllVehicles() {
+    if (this.activeMount !== 'none') {
+      this.exitCurrentVehicleOrMount();
+    }
+    const defaults = createDefaultWorldVehicles();
+    this.worldVehicles.forEach((entry, idx) => {
+      const def = defaults[idx];
+      if (!def) return;
+      Object.assign(entry.state, def);
+      entry.mesh.position.set(def.x, def.y, def.z);
+      entry.mesh.rotation.set(0, def.yaw, 0);
+      entry.mesh.visible = true;
+    });
+    gameAudio.playPickup();
   }
 
   public setPet(pet: PetType) {
@@ -1452,7 +1882,25 @@ export class AetheriaEngine {
   }
 
   public triggerAction(
-    action: 'attack' | 'heavy' | 'offhand' | 'jump' | 'dodge' | 'skill1' | 'skill2' | 'skill3' | 'ultimate' | 'interact' | 'awakening' | 'meditate' | 'power',
+    action:
+      | 'attack'
+      | 'heavy'
+      | 'offhand'
+      | 'jump'
+      | 'dodge'
+      | 'skill1'
+      | 'skill2'
+      | 'skill3'
+      | 'ultimate'
+      | 'interact'
+      | 'awakening'
+      | 'meditate'
+      | 'power'
+      | 'crouch'
+      | 'toggle_view'
+      | 'headlights'
+      | 'horn'
+      | 'exit_vehicle',
   ) {
     if (this.gameState !== 'playing') return;
     const bar = this.vitals.activeSkillBar ?? [
@@ -1464,7 +1912,13 @@ export class AetheriaEngine {
     else if (action === 'heavy') this.performAttack(true);
     else if (action === 'offhand') this.performOffHandAction();
     else if (action === 'jump') {
-      if (!this.grounded && this.equipped?.elytra) {
+      if (this.isSitting) {
+        this.isSitting = false;
+        this.sitSeatPos = null;
+        this.jumpBuffer = 0.1;
+      } else if (this.isSwimming) {
+        this.vy = 5.4;
+      } else if (!this.grounded && this.equipped?.elytra && this.activeMount === 'none') {
         this.isGliding = !this.isGliding;
         if (this.isGliding) {
           this.vy = Math.max(this.vy, 1.8);
@@ -1490,6 +1944,11 @@ export class AetheriaEngine {
       }
     }
     else if (action === 'meditate') this.isMeditating = !this.isMeditating;
+    else if (action === 'crouch') this.toggleCrouch();
+    else if (action === 'toggle_view') this.toggleVehicleView();
+    else if (action === 'headlights') this.toggleVehicleHeadlights();
+    else if (action === 'horn') this.honkVehicle();
+    else if (action === 'exit_vehicle') this.exitCurrentVehicleOrMount();
   }
 
   public setWeather(weather: WeatherType) {
@@ -1600,11 +2059,12 @@ export class AetheriaEngine {
     this.comboStep = (this.comboStep + 1) % 3;
     gameAudio.playSlash(isHeavy);
 
-    // Face forward / locked target
+    // Face forward / locked target smoothly
     if (this.lockedEnemyId) {
       const target = this.enemies.find((e) => e.id === this.lockedEnemyId && e.state !== 'ko');
       if (target) {
-        this.playerYaw = Math.atan2(target.x - this.px, target.z - this.pz);
+        const desired = Math.atan2(target.x - this.px, target.z - this.pz);
+        this.playerYaw = normalizeAngle(this.playerYaw + normalizeAngle(desired - this.playerYaw) * 0.85);
       }
     }
 
@@ -1639,6 +2099,7 @@ export class AetheriaEngine {
         dmgRes.damage,
         ELEMENTS[this.character.primaryElement].color,
       );
+      gameAudio.playRangedShot();
       this.emitParticles(this.px + fwdX * 0.9, this.py + 1.35, this.pz + fwdZ * 0.9, '#38bdf8', 5, 3);
       return;
     }
@@ -1798,7 +2259,9 @@ export class AetheriaEngine {
     enemy.vx += (dx / len) * impulse;
     enemy.vz += (dz / len) * impulse;
 
-    this.emitParticles(enemy.x, enemy.y + 1.2, enemy.z, isCrit ? '#fde047' : '#38bdf8', isCrit ? 16 : 8, 5.5);
+    const bloodOn = this.settings.bloodEffects !== false;
+    const sparkColor = isCrit ? '#fde047' : bloodOn ? '#fb7185' : '#38bdf8';
+    this.emitParticles(enemy.x, enemy.y + 1.2, enemy.z, sparkColor, isCrit ? 16 : 8, 5.5);
     this.addDamagePopup(enemy.x, enemy.y + (enemy.isBoss ? 4.2 : 2.1), enemy.z, amount, isCrit);
     gameAudio.playHit(isCrit, knockHeavy);
 
@@ -1945,35 +2408,166 @@ export class AetheriaEngine {
     gameAudio.playDodge(this.getEquippedArmorCount());
   }
 
-  private tryInteract() {
-    // 1. Check nearby NPCs
+  private collectInteractableCandidates(): InteractableCandidate[] {
+    const candidates: InteractableCandidate[] = [];
+    for (const v of this.worldVehicles) {
+      if (v.state.occupant !== 'none') continue;
+      const meta = MOUNTS_CATALOG.find((m) => m.id === v.state.kind);
+      candidates.push({
+        id: v.state.id,
+        kind: 'vehicle',
+        label: `Board ${meta?.name ?? v.state.kind}`,
+        x: v.state.x,
+        z: v.state.z,
+        priority: 4.6,
+      });
+    }
+    for (const wp of this.worldProps) {
+      const p = wp.prop;
+      if (p.kind !== 'door' && p.kind !== 'chair' && p.kind !== 'bed') continue;
+      candidates.push({
+        id: p.id,
+        kind: p.kind,
+        label: p.kind === 'door' ? (p.isOpen ? 'Close Door' : 'Open Door') : p.label,
+        x: p.x,
+        z: p.z,
+        priority: 3.4,
+      });
+    }
     for (const npc of NPCS) {
       const entry = this.npcMeshes.get(npc.id);
       if (!entry) continue;
-      const dist = Math.hypot(entry.mesh.position.x - this.px, entry.mesh.position.z - this.pz);
-      if (dist < 4.5) {
-        this.callbacks.onNpcInteract(npc.id);
-        return;
-      }
+      candidates.push({
+        id: npc.id,
+        kind: 'npc',
+        label: `Talk to ${npc.name} (${npc.role})`,
+        x: entry.mesh.position.x,
+        z: entry.mesh.position.z,
+        priority: 4.1,
+      });
     }
-    // 2. Check nearby Farm Plots
     if (this.livingWorld) {
       for (const plot of this.livingWorld.farms) {
-        if (Math.hypot(plot.x - this.px, plot.z - this.pz) < 4.0) {
-          this.callbacks.onInteractFarm?.(plot.id);
-          this.emitParticles(plot.x, groundHeightAt(plot.x, plot.z) + 0.8, plot.z, '#eab308', 12, 4);
-          gameAudio.playPickup();
-          return;
-        }
+        const actionLabel = !plot.crop
+          ? 'Plant Crop in Farm Plot'
+          : plot.stage === 3
+          ? `Harvest Ripe ${plot.crop.replace('_', ' ')}`
+          : `Water ${plot.crop.replace('_', ' ')}`;
+        candidates.push({
+          id: plot.id,
+          kind: 'farm',
+          label: actionLabel,
+          x: plot.x,
+          z: plot.z,
+          priority: 2.5,
+        });
       }
     }
-    // 3. Check nearby resource nodes
     for (const node of this.resourceNodes) {
       if (node.respawnTimer > 0) continue;
-      if (Math.hypot(node.x - this.px, node.z - this.pz) < 4.2) {
-        this.harvestNode(node);
-        return;
+      candidates.push({
+        id: node.id,
+        kind: 'resource',
+        label: `Harvest ${node.templateId.replace('_', ' ')}`,
+        x: node.x,
+        z: node.z,
+        priority: 2.0,
+      });
+    }
+    return candidates;
+  }
+
+  private tryInteract() {
+    if (this.activeMount !== 'none') {
+      this.exitCurrentVehicleOrMount();
+      return;
+    }
+    if (this.isSitting) {
+      this.isSitting = false;
+      this.sitSeatPos = null;
+      return;
+    }
+
+    const best = resolveNearestInteractable(this.px, this.pz, this.collectInteractableCandidates(), 4.6);
+    if (!best) return;
+
+    if (best.kind === 'vehicle') {
+      const entry = this.worldVehicles.find((v) => v.state.id === best.id);
+      if (entry) {
+        this.activeWorldVehicleId = entry.state.id;
+        entry.state.occupant = 'player';
+        entry.mesh.visible = false;
+        this.px = entry.state.x;
+        this.py = entry.state.y;
+        this.pz = entry.state.z;
+        this.playerYaw = entry.state.yaw;
+        this.vx = 0;
+        this.vz = 0;
+        this.vy = 0;
+        this.setMount(entry.state.kind);
+        gameAudio.playVehicleDoor();
+        this.callbacks.onMountChanged?.(entry.state.kind);
       }
+      return;
+    }
+
+    if (best.kind === 'door') {
+      const wp = this.worldProps.find((w) => w.prop.id === best.id);
+      if (wp) {
+        wp.prop.isOpen = !wp.prop.isOpen;
+        gameAudio.playDoorCreak(wp.prop.isOpen);
+        this.addDamagePopup(wp.prop.x, wp.prop.y + 2.2, wp.prop.z, 0, false, wp.prop.isOpen ? 'DOOR OPENED' : 'DOOR CLOSED');
+      }
+      return;
+    }
+
+    if (best.kind === 'chair') {
+      const wp = this.worldProps.find((w) => w.prop.id === best.id);
+      if (wp) {
+        this.isSitting = true;
+        this.isCrouching = false;
+        this.isMeditating = false;
+        this.sitSeatPos = { x: wp.prop.x, y: wp.prop.y + 0.34, z: wp.prop.z, yaw: wp.prop.yaw };
+        this.px = wp.prop.x;
+        this.pz = wp.prop.z;
+        this.playerYaw = wp.prop.yaw;
+        this.vx = 0;
+        this.vz = 0;
+        gameAudio.playPickup();
+      }
+      return;
+    }
+
+    if (best.kind === 'bed') {
+      this.sleepTimer = 1.65;
+      this.vx = 0;
+      this.vz = 0;
+      this.timeOfDay = (this.timeOfDay + 6) % 24;
+      this.callbacks.onRestAdvanceTime?.(6, 0.55);
+      gameAudio.playBreakthrough();
+      this.emitParticles(this.px, this.py + 1.2, this.pz, '#fde047', 16, 4.5);
+      this.addDamagePopup(this.px, this.py + 2.1, this.pz, 0, false, 'RESTED +6 HOURS');
+      return;
+    }
+
+    if (best.kind === 'npc') {
+      this.callbacks.onNpcInteract(best.id);
+      return;
+    }
+
+    if (best.kind === 'farm') {
+      this.callbacks.onInteractFarm?.(best.id);
+      const plot = this.livingWorld?.farms.find((f) => f.id === best.id);
+      if (plot) {
+        this.emitParticles(plot.x, groundHeightAt(plot.x, plot.z) + 0.8, plot.z, '#eab308', 12, 4);
+      }
+      gameAudio.playPickup();
+      return;
+    }
+
+    if (best.kind === 'resource') {
+      const node = this.resourceNodes.find((n) => n.id === best.id);
+      if (node) this.harvestNode(node);
     }
   }
 
@@ -2031,8 +2625,12 @@ export class AetheriaEngine {
   private update(dt: number, elapsed: number) {
     // Ambient animations run on title + playing
     this.timeOfDay = (this.timeOfDay + dt * 0.04) % 24;
+    this.shaderTimeUniform.value = elapsed;
+    this.shaderWindUniform.value =
+      this.weather === 'thunderstorm' ? 2.15 : this.weather === 'rain' ? 1.55 : 1.0;
+
     this.updateAtmosphereAndLighting(dt, elapsed);
-    this.updateWaterAndWorldProps(elapsed);
+    this.updateWaterAndWorldProps(dt, elapsed);
 
     if (this.studioMode) {
       this.updateStudioCamera(dt);
@@ -2075,6 +2673,8 @@ export class AetheriaEngine {
     }
     const mountMeta = MOUNTS_CATALOG.find((m) => m.id === this.activeMount) ?? MOUNTS_CATALOG[0];
     const isFlyingNow = this.isGliding || (mountMeta.canFly && !this.grounded);
+    const isRainingNow = this.weather === 'rain' || this.weather === 'thunderstorm';
+    const nearWaterNow = waterDepthAt(this.px, this.pz) > 0 || Math.abs(this.pz - 26) < 18;
     gameAudio.tickAdaptiveMusic(dt, {
       biome: currentBiome,
       hpRatio: this.vitals.hp / Math.max(1, this.vitals.maxHp),
@@ -2086,6 +2686,8 @@ export class AetheriaEngine {
       isFlying: isFlyingNow,
       mount: this.activeMount,
       equippedArmorCount: this.getEquippedArmorCount(),
+      isRaining: isRainingNow,
+      nearWater: nearWaterNow,
     });
     const beat = gameAudio.getBeatState();
     this.criticalBeatPulse = beat.beatIntensity;
@@ -2136,21 +2738,40 @@ export class AetheriaEngine {
     const sunY = Math.sin(sunAngle);
     const dayFactor = THREE.MathUtils.clamp((sunY + 0.25) / 1.1, 0.12, 1.0);
 
+    // Occasional lightning flash during thunderstorms
+    if (this.weather === 'thunderstorm') {
+      if (this.lightningFlash <= 0 && Math.random() < dt * 0.14) {
+        this.lightningFlash = 0.22;
+      }
+      this.lightningFlash = Math.max(0, this.lightningFlash - dt);
+    } else {
+      this.lightningFlash = 0;
+    }
+
     this.sunLight.position.set(
       this.px + Math.cos(sunAngle) * 55,
       Math.max(12, sunY * 65 + 18),
       this.pz + 28,
     );
     this.sunLight.target.position.set(this.px, this.py, this.pz);
-    this.sunLight.intensity = 0.55 + dayFactor * 1.45;
-    this.hemiLight.intensity = 0.38 + dayFactor * 0.45;
+    const stormDamp = this.weather === 'rain' ? 0.85 : this.weather === 'thunderstorm' ? 0.72 : 1.0;
+    this.sunLight.intensity = (0.55 + dayFactor * 1.45) * stormDamp + this.lightningFlash * 3.8;
+    this.hemiLight.intensity = 0.38 + dayFactor * 0.45 + this.lightningFlash * 1.2;
 
     const targetFog = _color.set(BIOMES[biome].fogColor);
     if (dayFactor < 0.4) {
       targetFog.lerp(new THREE.Color('#090d1a'), 0.6);
     }
+    if (this.weather === 'thunderstorm') {
+      targetFog.lerp(new THREE.Color('#1e293b'), 0.45);
+    }
     (this.scene.background as THREE.Color).lerp(targetFog, Math.min(1, dt * 1.5));
     (this.scene.fog as THREE.FogExp2).color.copy(this.scene.background as THREE.Color);
+
+    // Wet sheen on terrain during rain/storms
+    const tMat = this.terrainMesh.material as THREE.MeshStandardMaterial;
+    const targetRough = this.weather === 'rain' || this.weather === 'thunderstorm' ? 0.54 : 0.88;
+    tMat.roughness = THREE.MathUtils.lerp(tMat.roughness, targetRough, Math.min(1, dt * 1.2));
 
     // Dynamic weather cycling
     if (this.settings.weatherEnabled) {
@@ -2180,11 +2801,41 @@ export class AetheriaEngine {
     }
   }
 
-  private updateWaterAndWorldProps(elapsed: number) {
-    this.waterMesh.position.y = WATER_LEVEL + Math.sin(elapsed * 1.3) * 0.06;
+  private updateWaterAndWorldProps(dt: number, elapsed: number) {
+    this.waterMesh.position.y = WATER_LEVEL + Math.sin(elapsed * 1.3) * 0.04;
     if (this.textures?.waterBump) {
       this.textures.waterBump.offset.x = (elapsed * 0.028) % 1;
       this.textures.waterBump.offset.y = (elapsed * 0.02) % 1;
+    }
+    if (this.cloudInstanced && this.cloudData.length > 0) {
+      for (let i = 0; i < this.cloudData.length; i++) {
+        const c = this.cloudData[i];
+        c.x += c.speed * dt;
+        if (c.x > WORLD_RADIUS + 20) c.x = -WORLD_RADIUS - 20;
+        _scale.set(c.sx, c.sy, c.sz);
+        _quat.identity();
+        _mat4.compose(_v1.set(c.x, c.y, c.z), _quat, _scale);
+        this.cloudInstanced.setMatrixAt(i, _mat4);
+      }
+      this.cloudInstanced.instanceMatrix.needsUpdate = true;
+    }
+    for (const wp of this.worldProps) {
+      if (wp.prop.kind === 'door') {
+        const pivot = wp.mesh.getObjectByName('door_pivot');
+        if (pivot) {
+          const targetRot = wp.prop.isOpen ? -Math.PI * 0.48 : 0;
+          pivot.rotation.y = THREE.MathUtils.lerp(pivot.rotation.y, targetRot, Math.min(1, dt * 8));
+        }
+      }
+    }
+    for (const v of this.worldVehicles) {
+      if (v.state.doorOpen > 0.01) {
+        v.state.doorOpen = Math.max(0, v.state.doorOpen - dt * 1.8);
+        const doorPivot = v.mesh.userData.doorPivot as THREE.Object3D | undefined;
+        if (doorPivot) {
+          doorPivot.rotation.y = -v.state.doorOpen * 0.75;
+        }
+      }
     }
     const crystal = this.scene.getObjectByName('sanctum_crystal');
     if (crystal) {
@@ -2228,6 +2879,10 @@ export class AetheriaEngine {
     this.offHandTimer = Math.max(0, this.offHandTimer - dt);
     this.dodgeTimer = Math.max(0, this.dodgeTimer - dt);
     this.dodgeCooldown = Math.max(0, this.dodgeCooldown - dt);
+    this.sleepTimer = Math.max(0, this.sleepTimer - dt);
+    this.consumeAnimTimer = Math.max(0, this.consumeAnimTimer - dt);
+    this.knockbackTimer = Math.max(0, this.knockbackTimer - dt);
+    this.landTimer = Math.max(0, this.landTimer - dt);
 
     // Smooth keyboard 360° orbit assist ([ and ])
     if (this.heldKeys.has('BracketLeft')) this.camYawVel += 4.2 * dt;
@@ -2235,7 +2890,12 @@ export class AetheriaEngine {
 
     // One-shot keyboard triggers
     if (this.justPressed.has('Space')) {
-      if (!this.grounded && this.equipped?.elytra && this.activeMount === 'none') {
+      if (this.isSitting) {
+        this.isSitting = false;
+        this.sitSeatPos = null;
+      } else if (this.isSwimming) {
+        this.vy = 5.2;
+      } else if (!this.grounded && this.equipped?.elytra && this.activeMount === 'none') {
         this.isGliding = !this.isGliding;
         if (this.isGliding) {
           this.vy = Math.max(this.vy, 1.8);
@@ -2251,6 +2911,10 @@ export class AetheriaEngine {
     if (this.justPressed.has('KeyG')) this.performOffHandAction();
     if (this.justPressed.has(this.settings.keybinds.dodge)) this.performDodge();
     if (this.justPressed.has(this.settings.keybinds.interact)) this.tryInteract();
+    if (this.justPressed.has('KeyZ')) this.toggleCrouch();
+    if (this.justPressed.has('KeyL')) this.toggleVehicleHeadlights();
+    if (this.justPressed.has('KeyN')) this.honkVehicle();
+    if (this.justPressed.has('KeyY')) this.toggleVehicleView();
 
     const bar = this.vitals.activeSkillBar ?? [
       this.character.primaryElement,
@@ -2267,126 +2931,351 @@ export class AetheriaEngine {
 
     this.jumpBuffer = Math.max(0, this.jumpBuffer - dt);
     this.attackBuffer = Math.max(0, this.attackBuffer - dt);
-    if (this.attackBuffer > 0 && this.attackCooldown <= 0) {
+    if (this.attackBuffer > 0 && this.attackCooldown <= 0 && this.activeMount === 'none') {
       this.attackBuffer = 0;
       this.performAttack(false);
     }
 
-    // Horizontal movement relative to camera yaw
+    // Gather movement input
     let inX = this.mobileMove.x;
     let inZ = this.mobileMove.y;
-    if (this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp')) inZ -= 1;
-    if (this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown')) inZ += 1;
-    if (this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft')) inX -= 1;
-    if (this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight')) inX += 1;
+    if (!this.tvHudFocusLock) {
+      if (this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp')) inZ -= 1;
+      if (this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown')) inZ += 1;
+      if (
+        this.heldKeys.has('KeyA') ||
+        ((!this.settings.tvMode || this.activeMount !== 'none') && this.heldKeys.has('ArrowLeft'))
+      ) {
+        inX -= 1;
+      }
+      if (
+        this.heldKeys.has('KeyD') ||
+        ((!this.settings.tvMode || this.activeMount !== 'none') && this.heldKeys.has('ArrowRight'))
+      ) {
+        inX += 1;
+      }
+      if (this.settings.tvMode && this.activeMount === 'none') {
+        const turnMult = this.settings.tvDpadTurnSpeed ?? 1.0;
+        if (this.heldKeys.has('ArrowLeft')) this.camYawVel += 4.4 * turnMult * dt;
+        if (this.heldKeys.has('ArrowRight')) this.camYawVel -= 4.4 * turnMult * dt;
+      }
+    }
 
     const inputLen = Math.hypot(inX, inZ);
     if (inputLen > 0.05) {
       this.isMeditating = false;
+      this.isSitting = false;
+      this.sitSeatPos = null;
       inX /= Math.max(1, inputLen);
       inZ /= Math.max(1, inputLen);
     }
 
-    const sinC = Math.sin(this.camYaw);
-    const cosC = Math.cos(this.camYaw);
-    const worldDirX = inX * cosC + inZ * sinC;
-    const worldDirZ = -inX * sinC + inZ * cosC;
-
-    const mountMeta = MOUNTS_CATALOG.find((m) => m.id === this.activeMount) ?? MOUNTS_CATALOG[0];
-    const agilityMult = 1 + (this.vitals.skillUpgrades?.agility ?? 0) * 0.05;
     const isSprinting =
       (this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight')) && this.vitals.stamina > 4;
-    const baseSpeed = 8.4 * agilityMult * mountMeta.speedMult * (isSprinting ? 1.45 : 1.0) * (this.vitals.awakeningActive ? 1.25 : 1.0);
-
     const biomeNow = getBiomeAt(this.px, this.pz);
-    const surfaceTraction = getTerrainTraction(biomeNow, this.px, this.pz).traction;
-    if (this.isGliding && this.equipped?.elytra && !mountMeta.canFly) {
-      const glideSpeed = (this.equipped.elytra.stats?.glideSpeed ?? 22) * agilityMult;
-      const dirX = inputLen > 0.05 ? worldDirX : Math.sin(this.playerYaw);
-      const dirZ = inputLen > 0.05 ? worldDirZ : Math.cos(this.playerYaw);
-      this.vx = THREE.MathUtils.damp(this.vx, dirX * glideSpeed, 4.5, dt);
-      this.vz = THREE.MathUtils.damp(this.vz, dirZ * glideSpeed, 4.5, dt);
-    } else if (this.dodgeTimer <= 0) {
-      const targetVx = inputLen > 0.05 ? worldDirX * baseSpeed : 0;
-      const targetVz = inputLen > 0.05 ? worldDirZ * baseSpeed : 0;
-      const baseAccel = this.activeMount === 'omega_m4_coupe' ? 6.5 : 13.0;
-      const accel = baseAccel * surfaceTraction;
-      this.vx = THREE.MathUtils.damp(this.vx, targetVx, accel, dt);
-      this.vz = THREE.MathUtils.damp(this.vz, targetVz, accel, dt);
-    }
+    const physSpec = getVehiclePhysicsSpec(this.activeMount);
+    this.prevPlayerYaw = this.playerYaw;
 
-    if (inputLen > 0.08) {
-      const desiredYaw = Math.atan2(worldDirX, worldDirZ);
-      let diff = desiredYaw - this.playerYaw;
-      while (diff > Math.PI) diff -= Math.PI * 2;
-      while (diff < -Math.PI) diff += Math.PI * 2;
-      this.playerYaw += diff * Math.min(1, dt * 12);
-    }
+    let isBraking = false;
+    let isReversing = false;
 
-    // Gravity / Flight / Elytra Gliding (Aerodynamics & Thermal Updrafts)
-    if (mountMeta.canFly) {
+    if (physSpec.domain === 'ground_car' || physSpec.domain === 'ground_moto') {
       this.isGliding = false;
+      this.isSwimming = false;
+      this.isDiving = false;
+      const step = stepGroundVehicle({
+        x: this.px,
+        y: this.py,
+        z: this.pz,
+        yaw: this.playerYaw,
+        speed: this.vehicleSpeed,
+        steerAngle: this.vehicleSteer,
+        throttle: -inZ,
+        steer: -inX,
+        boost: isSprinting,
+        dt,
+        kind: this.activeMount,
+      });
+      this.px = step.x;
+      this.py = step.y;
+      this.pz = step.z;
+      this.playerYaw = step.yaw;
+      this.vehicleSpeed = step.speed;
+      this.vehicleSteer = step.steerAngle;
+      this.vehiclePitch = step.pitch;
+      this.vehicleRoll = step.roll;
+      this.wheelSpin += step.wheelSpinDelta;
+      this.vx = Math.sin(step.yaw) * step.speed;
+      this.vz = Math.cos(step.yaw) * step.speed;
+      this.vy = 0;
+      this.grounded = true;
+      isBraking = step.isBraking;
+      isReversing = step.isReversing;
+      this.poseState = this.activeMount === 'aether_moto' ? 'riding_bike' : 'driving';
+    } else if (physSpec.domain === 'watercraft') {
+      this.isGliding = false;
+      this.isSwimming = false;
+      this.isDiving = false;
+      const step = stepWatercraft({
+        x: this.px,
+        y: this.py,
+        z: this.pz,
+        yaw: this.playerYaw,
+        speed: this.vehicleSpeed,
+        throttle: -inZ,
+        steer: -inX,
+        boost: isSprinting,
+        time: elapsed,
+        dt,
+        kind: this.activeMount,
+      });
+      this.px = step.x;
+      this.py = step.y;
+      this.pz = step.z;
+      this.playerYaw = step.yaw;
+      this.vehicleSpeed = step.speed;
+      this.vehiclePitch = step.pitch;
+      this.vehicleRoll = step.roll;
+      this.wheelSpin += step.speed * dt * 6;
+      this.vx = Math.sin(step.yaw) * step.speed;
+      this.vz = Math.cos(step.yaw) * step.speed;
+      this.vy = 0;
+      this.grounded = true;
+      this.poseState = 'piloting_boat';
+      if (step.wakeIntensity > 0.14 && Math.random() < 0.65) {
+        const sternX = this.px - Math.sin(this.playerYaw) * 2.5;
+        const sternZ = this.pz - Math.cos(this.playerYaw) * 2.5;
+        this.emitParticles(sternX, WATER_LEVEL + 0.1, sternZ, '#e0f2fe', 2, 2.2 * step.wakeIntensity);
+      }
+    } else if (physSpec.domain === 'aircraft') {
+      this.isGliding = false;
+      this.isSwimming = false;
+      this.isDiving = false;
+      const climb = (this.heldKeys.has('Space') ? 1 : 0) - (this.heldKeys.has('ControlLeft') ? 1 : 0);
+      const step = stepAircraft({
+        x: this.px,
+        y: this.py,
+        z: this.pz,
+        yaw: this.playerYaw,
+        pitch: this.vehiclePitch,
+        roll: this.vehicleRoll,
+        speed: this.vehicleSpeed,
+        throttle: -inZ,
+        steer: -inX,
+        climb,
+        boost: isSprinting,
+        dt,
+        kind: this.activeMount,
+      });
+      this.px = step.x;
+      this.py = step.y;
+      this.pz = step.z;
+      this.playerYaw = step.yaw;
+      this.vehicleSpeed = step.speed;
+      this.vehiclePitch = step.pitch;
+      this.vehicleRoll = step.roll;
+      this.vx = Math.sin(step.yaw) * step.speed;
+      this.vz = Math.cos(step.yaw) * step.speed;
+      this.vy = 0;
+      this.grounded = !step.airborne;
+      this.poseState = 'piloting_jet';
+      if (this.mountGroup?.userData.afterburners) {
+        const flames = this.mountGroup.userData.afterburners as THREE.Mesh[];
+        flames.forEach((f) => {
+          f.visible = step.afterburner > 0.12;
+          f.scale.set(1, 0.4 + step.afterburner * 1.4, 1);
+        });
+      }
+      if (step.airborne && step.afterburner > 0.28 && Math.random() < 0.45) {
+        const tailX = this.px - Math.sin(this.playerYaw) * 3.8;
+        const tailZ = this.pz - Math.cos(this.playerYaw) * 3.8;
+        this.emitParticles(tailX, this.py + 0.65, tailZ, isSprinting ? '#f97316' : '#e2e8f0', 1, 1.8);
+      }
+    } else if (physSpec.domain === 'mount_flight') {
+      // Aerial Spirit Mounts (Dragon, Flying Sword, Sky Galleon)
+      const sinC = Math.sin(this.camYaw);
+      const cosC = Math.cos(this.camYaw);
+      const worldDirX = inX * cosC + inZ * sinC;
+      const worldDirZ = -inX * sinC + inZ * cosC;
+      const agilityMult = 1 + (this.vitals.skillUpgrades?.agility ?? 0) * 0.05;
+      const targetSpeed = physSpec.maxForwardSpeed * agilityMult * (isSprinting ? 1.25 : 1.0);
+      this.vx = THREE.MathUtils.damp(this.vx, inputLen > 0.05 ? worldDirX * targetSpeed : 0, 7, dt);
+      this.vz = THREE.MathUtils.damp(this.vz, inputLen > 0.05 ? worldDirZ * targetSpeed : 0, 7, dt);
+      if (inputLen > 0.08) {
+        const desiredYaw = Math.atan2(worldDirX, worldDirZ);
+        this.playerYaw = normalizeAngle(this.playerYaw + normalizeAngle(desiredYaw - this.playerYaw) * Math.min(1, dt * 8));
+      }
       if (this.heldKeys.has('Space')) this.vy = THREE.MathUtils.damp(this.vy, 10, 8, dt);
       else if (this.heldKeys.has('ControlLeft')) this.vy = THREE.MathUtils.damp(this.vy, -10, 8, dt);
       else this.vy = THREE.MathUtils.damp(this.vy, 0, 6, dt);
-    } else if (this.isGliding && this.equipped?.elytra) {
-      const aero = calculateAerodynamicLift(biomeNow, this.py, true);
-      const baseSink = this.heldKeys.has('Space')
-        ? -1.2
-        : this.heldKeys.has('ControlLeft')
-        ? -11.5
-        : -2.6;
-      const targetSink = Math.min(2.2, baseSink + aero.sinkAdjustment);
-      this.vy = THREE.MathUtils.damp(this.vy, targetSink, 5.5, dt);
-      if (Math.random() < 0.25) {
-        this.emitParticles(this.px, this.py + 0.9, this.pz, aero.thermalUpdraft > 0.5 ? '#fb923c' : '#bae6fd', 1, 1.5);
-      }
-    } else {
-      this.isGliding = false;
-      if (this.grounded) {
-        this.coyoteTimer = 0.1;
+      this.px += this.vx * dt;
+      this.py += this.vy * dt;
+      this.pz += this.vz * dt;
+      const supportY = Math.max(WATER_LEVEL + 0.15, getSupportHeightAt(this.px, this.py, this.pz));
+      if (this.py <= supportY) {
+        this.py = supportY;
+        this.vy = 0;
+        this.grounded = true;
       } else {
-        this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
-      }
-      if (this.jumpBuffer > 0 && this.coyoteTimer > 0) {
-        this.jumpBuffer = 0;
-        this.coyoteTimer = 0;
-        this.vy = 11.4;
         this.grounded = false;
-        this.squashY = 1.2;
-        gameAudio.playJump(this.getEquippedArmorCount());
       }
-      if (!this.heldKeys.has('Space') && this.vy > 3.5) {
-        this.vy *= 0.92; // Variable jump cut
+      this.vehiclePitch = THREE.MathUtils.damp(this.vehiclePitch, THREE.MathUtils.clamp(-this.vy * 0.03, -0.35, 0.35), 7, dt);
+      this.vehicleRoll = 0;
+      this.poseState = 'riding_mount';
+    } else {
+      // On-foot Survival / RPG Locomotion (walk, jog, sprint, crouch, swim, dive, roll, glide, sit, sleep)
+      this.vehicleSpeed = 0;
+      this.vehiclePitch = 0;
+      this.vehicleRoll = 0;
+
+      const sinC = Math.sin(this.camYaw);
+      const cosC = Math.cos(this.camYaw);
+      const worldDirX = inX * cosC + inZ * sinC;
+      const worldDirZ = -inX * sinC + inZ * cosC;
+
+      const waterEval = evaluateWaterLocomotion({
+        x: this.px,
+        y: this.py,
+        z: this.pz,
+        vy: this.vy,
+        ascendInput: this.heldKeys.has('Space'),
+        diveInput: this.heldKeys.has('ControlLeft'),
+        isMountedOrGliding: this.isGliding && Boolean(this.equipped?.elytra),
+        dt,
+      });
+      this.isSwimming = waterEval.swimming;
+      this.isDiving = waterEval.diving;
+      if (this.isSwimming && !this.wasSwimming) {
+        gameAudio.playWaterSplash();
+        this.emitParticles(this.px, WATER_LEVEL + 0.15, this.pz, '#bae6fd', 12, 4);
       }
-      this.vy -= 26.0 * dt;
+      this.wasSwimming = this.isSwimming;
+      if (this.isSwimming) {
+        this.isCrouching = false;
+      }
+
+      const agilityMult = 1 + (this.vitals.skillUpgrades?.agility ?? 0) * 0.05;
+      const injuredFactor = this.vitals.hp < this.vitals.maxHp * 0.25 ? 0.72 : 1.0;
+      const exhaustedFactor = this.vitals.stamina < 12 ? 0.65 : 1.0;
+      const crouchFactor = this.isCrouching ? 0.52 : 1.0;
+      const baseSpeed =
+        8.4 *
+        agilityMult *
+        (isSprinting && !this.isCrouching ? 1.45 : 1.0) *
+        (this.vitals.awakeningActive ? 1.25 : 1.0) *
+        waterEval.speedMultiplier *
+        crouchFactor *
+        injuredFactor *
+        exhaustedFactor;
+
+      const surfaceTraction = getTerrainTraction(biomeNow, this.px, this.pz).traction;
+      if (this.sleepTimer > 0) {
+        this.vx = 0;
+        this.vz = 0;
+      } else if (this.isGliding && this.equipped?.elytra) {
+        const glideSpeed = (this.equipped.elytra.stats?.glideSpeed ?? 22) * agilityMult;
+        const dirX = inputLen > 0.05 ? worldDirX : Math.sin(this.playerYaw);
+        const dirZ = inputLen > 0.05 ? worldDirZ : Math.cos(this.playerYaw);
+        this.vx = THREE.MathUtils.damp(this.vx, dirX * glideSpeed, 4.5, dt);
+        this.vz = THREE.MathUtils.damp(this.vz, dirZ * glideSpeed, 4.5, dt);
+      } else if (this.dodgeTimer <= 0 && this.knockbackTimer <= 0) {
+        const targetVx = inputLen > 0.05 ? worldDirX * baseSpeed : 0;
+        const targetVz = inputLen > 0.05 ? worldDirZ * baseSpeed : 0;
+        this.vx = THREE.MathUtils.damp(this.vx, targetVx, 13.0 * surfaceTraction, dt);
+        this.vz = THREE.MathUtils.damp(this.vz, targetVz, 13.0 * surfaceTraction, dt);
+      }
+
+      if (inputLen > 0.08 && this.sleepTimer <= 0) {
+        const desiredYaw = Math.atan2(worldDirX, worldDirZ);
+        const diff = normalizeAngle(desiredYaw - this.playerYaw);
+        this.playerYaw = normalizeAngle(this.playerYaw + diff * Math.min(1, dt * 12));
+      }
+
+      if (this.isSwimming) {
+        this.isGliding = false;
+        this.py = waterEval.y;
+        this.vy = waterEval.vy;
+        this.grounded = false;
+      } else if (this.isGliding && this.equipped?.elytra) {
+        const aero = calculateAerodynamicLift(biomeNow, this.py, true);
+        const baseSink = this.heldKeys.has('Space') ? -1.2 : this.heldKeys.has('ControlLeft') ? -11.5 : -2.6;
+        const targetSink = Math.min(2.2, baseSink + aero.sinkAdjustment);
+        this.vy = THREE.MathUtils.damp(this.vy, targetSink, 5.5, dt);
+        if (Math.random() < 0.25) {
+          this.emitParticles(this.px, this.py + 0.9, this.pz, aero.thermalUpdraft > 0.5 ? '#fb923c' : '#bae6fd', 1, 1.5);
+        }
+      } else {
+        this.isGliding = false;
+        this.coyoteTimer = this.grounded ? 0.1 : Math.max(0, this.coyoteTimer - dt);
+        if (this.jumpBuffer > 0 && this.coyoteTimer > 0 && this.sleepTimer <= 0) {
+          this.jumpBuffer = 0;
+          this.coyoteTimer = 0;
+          this.isCrouching = false;
+          this.vy = 11.4;
+          this.grounded = false;
+          this.squashY = 1.2;
+          gameAudio.playJump(this.getEquippedArmorCount());
+        }
+        if (!this.heldKeys.has('Space') && this.vy > 3.5) {
+          this.vy *= 0.92;
+        }
+        this.vy -= 26.0 * dt;
+      }
+
+      this.px += this.vx * dt;
+      if (!this.isSwimming) {
+        this.py += this.vy * dt;
+      }
+      this.pz += this.vz * dt;
     }
 
-    this.px += this.vx * dt;
-    this.py += this.vy * dt;
-    this.pz += this.vz * dt;
-
-    // World radial boundary clamp (smooth natural cliff wall)
+    // World radial boundary clamp
     const dist = Math.hypot(this.px, this.pz);
     if (dist > WORLD_RADIUS - 4) {
       const clampScale = (WORLD_RADIUS - 4) / dist;
       this.px *= clampScale;
       this.pz *= clampScale;
+      if (this.activeMount !== 'none') this.vehicleSpeed *= 0.4;
     }
 
-    const supportY = getSupportHeightAt(this.px, this.py, this.pz);
-    const minSurfaceY = this.activeMount === 'astral_skiff' ? Math.max(supportY, WATER_LEVEL + 0.1) : supportY;
-    if (this.py <= minSurfaceY) {
-      if (!this.grounded && this.vy < -6) {
-        this.squashY = 0.78;
-        this.emitParticles(this.px, minSurfaceY + 0.1, this.pz, '#94a3b8', 5, 2.5);
+    // Ground clamp for on-foot non-swimming states
+    if (physSpec.domain === 'none' && !this.isSwimming) {
+      const supportY = getSupportHeightAt(this.px, this.py, this.pz);
+      if (this.py <= supportY) {
+        if (!this.grounded && this.vy < -6) {
+          this.squashY = 0.78;
+          this.landTimer = 0.2;
+          this.emitParticles(this.px, supportY + 0.1, this.pz, '#94a3b8', 5, 2.5);
+        }
+        this.py = supportY;
+        this.vy = 0;
+        this.grounded = true;
+        this.isGliding = false;
+      } else {
+        this.grounded = false;
       }
-      this.py = minSurfaceY;
-      this.vy = 0;
-      this.grounded = true;
-      this.isGliding = false;
-    } else {
-      this.grounded = false;
+    }
+
+    // Determine semantic PlayerPoseState
+    const speedHoriz = Math.hypot(this.vx, this.vz);
+    if (this.activeMount === 'none') {
+      if (this.sleepTimer > 0) this.poseState = 'sleep';
+      else if (this.isSitting) this.poseState = 'sit';
+      else if (this.knockbackTimer > 0) this.poseState = 'knockback';
+      else if (this.dodgeTimer > 0) this.poseState = 'roll';
+      else if (this.consumeAnimTimer > 0) this.poseState = 'eat_drink';
+      else if (this.isDiving) this.poseState = 'dive';
+      else if (this.isSwimming) this.poseState = 'swim';
+      else if (this.isGliding) this.poseState = 'glide';
+      else if (!this.grounded) this.poseState = this.vy > 0.8 ? 'jump' : 'fall';
+      else if (this.isMeditating) this.poseState = 'meditate';
+      else if (this.isCrouching) this.poseState = speedHoriz > 0.6 ? 'sneak' : 'crouch';
+      else if (speedHoriz > 10.5) this.poseState = 'sprint';
+      else if (speedHoriz > 6.5) this.poseState = 'run';
+      else if (speedHoriz > 0.8) this.poseState = 'walk';
+      else if (this.vitals.hp < this.vitals.maxHp * 0.25) this.poseState = 'injured';
+      else if (this.vitals.stamina < 12) this.poseState = 'exhausted';
+      else this.poseState = 'idle';
     }
 
     // Squash & stretch recovery
@@ -2394,58 +3283,215 @@ export class AetheriaEngine {
     const invXZ = 1 / Math.sqrt(Math.max(0.5, this.squashY));
 
     // Pose Hero Rig
-    const mountSeatOffset =
-      this.activeMount === 'none'
-        ? 0
-        : this.activeMount === 'omega_m4_coupe' || this.activeMount === 'astral_skiff'
-        ? 0.25
-        : 0.65;
-    this.heroRig.root.position.set(this.px, this.py + mountSeatOffset, this.pz);
-    this.heroRig.root.rotation.y = this.playerYaw;
+    const inEnclosedVehicle =
+      this.activeMount === 'omega_suv_4x4' ||
+      this.activeMount === 'omega_m4_coupe' ||
+      this.activeMount === 'storm_jet' ||
+      this.activeMount === 'wave_speedboat' ||
+      this.activeMount === 'astral_skiff';
+    const seatLocalX =
+      this.activeMount === 'omega_suv_4x4' || this.activeMount === 'omega_m4_coupe' || this.activeMount === 'wave_speedboat'
+        ? -0.38
+        : 0;
+    const seatLocalZ = this.activeMount === 'storm_jet' ? 0.65 : this.activeMount === 'wave_speedboat' ? 0.15 : -0.05;
+    const seatOffset =
+      this.activeMount !== 'none'
+        ? physSpec.seatHeightOffset
+        : this.isSitting && this.sitSeatPos
+        ? 0.08
+        : this.isCrouching
+        ? -0.26
+        : 0;
+    const worldSeatX = this.px + seatLocalX * Math.cos(this.playerYaw) + seatLocalZ * Math.sin(this.playerYaw);
+    const worldSeatZ = this.pz - seatLocalX * Math.sin(this.playerYaw) + seatLocalZ * Math.cos(this.playerYaw);
+    this.heroRig.root.position.set(worldSeatX, this.py + seatOffset, worldSeatZ);
+    this.heroRig.root.rotation.set(
+      this.activeMount !== 'none' ? this.vehiclePitch : this.dodgeTimer > 0 ? (1 - this.dodgeTimer / 0.24) * Math.PI * 2 : 0,
+      this.playerYaw,
+      this.activeMount !== 'none' ? this.vehicleRoll : 0,
+    );
     this.heroRig.bodyScale.scale.set(invXZ, this.squashY, invXZ);
 
-    // Elytra wing spread & body pitch during gliding
+    // Tuck bulky weapons/cape/wings cleanly inside enclosed vehicles & cockpits
+    const showGearOutside = !inEnclosedVehicle && this.activeMount !== 'aether_moto';
+    this.heroRig.weaponMount.visible = showGearOutside;
+    this.heroRig.offHandMount.visible = showGearOutside;
+    if (this.heroRig.cape) this.heroRig.cape.visible = showGearOutside;
+    this.heroRig.elytraGroup.visible = showGearOutside && Boolean(this.equipped?.elytra);
+
+    // Eye blinking (periodic natural blink)
+    this.blinkTimer -= dt;
+    const isBlinking = this.blinkTimer <= 0.11;
+    if (this.blinkTimer <= 0) this.blinkTimer = 2.4 + Math.random() * 2.2;
+    const lidScale = isBlinking || this.poseState === 'sleep' ? 1.0 : 0.05;
+    this.heroRig.eyelidL.scale.y = THREE.MathUtils.damp(this.heroRig.eyelidL.scale.y, lidScale, 26, dt);
+    this.heroRig.eyelidR.scale.y = THREE.MathUtils.damp(this.heroRig.eyelidR.scale.y, lidScale, 26, dt);
+
+    // Subtle idle head scan + turn banking + cape flow
+    const yawRate = normalizeAngle(this.playerYaw - this.prevPlayerYaw) / Math.max(0.001, dt);
+    const desiredHeadY = this.poseState === 'idle' ? Math.sin(elapsed * 0.85) * 0.22 : THREE.MathUtils.clamp(yawRate * 0.04, -0.35, 0.35);
+    this.heroRig.head.rotation.y = THREE.MathUtils.damp(this.heroRig.head.rotation.y, desiredHeadY, 8, dt);
+
+    const capeFlutter = Math.sin(elapsed * (3.5 + speedHoriz * 0.45)) * (0.06 + Math.min(0.32, speedHoriz * 0.025));
+    if (this.heroRig.cape) {
+      this.heroRig.cape.rotation.x = THREE.MathUtils.damp(this.heroRig.cape.rotation.x, 0.14 + Math.min(0.65, speedHoriz * 0.04) + capeFlutter, 8, dt);
+    }
+    if (this.heroRig.capeLower) {
+      this.heroRig.capeLower.rotation.x = THREE.MathUtils.damp(this.heroRig.capeLower.rotation.x, 0.08 + capeFlutter * 1.4, 8, dt);
+    }
+
+    // Back shield visibility (strapped on back unless blocking or seated inside cabin)
+    this.heroRig.backShield.visible = showGearOutside && this.equipped?.offHand?.category === 'shield' && !this.isBlocking;
+
+    // Elytra wing spread & body pitch
     if (this.isGliding && this.heroRig.elytraGroup.visible) {
-      this.heroRig.torso.rotation.x = THREE.MathUtils.damp(this.heroRig.torso.rotation.x, 0.5, 10, dt);
-      this.heroRig.elytraLeft.rotation.z = THREE.MathUtils.damp(this.heroRig.elytraLeft.rotation.z, -1.05, 10, dt);
-      this.heroRig.elytraRight.rotation.z = THREE.MathUtils.damp(this.heroRig.elytraRight.rotation.z, 1.05, 10, dt);
+      this.heroRig.torso.rotation.x = THREE.MathUtils.damp(this.heroRig.torso.rotation.x, 0.52, 10, dt);
+      this.heroRig.elytraLeft.rotation.z = THREE.MathUtils.damp(this.heroRig.elytraLeft.rotation.z, -1.08, 10, dt);
+      this.heroRig.elytraRight.rotation.z = THREE.MathUtils.damp(this.heroRig.elytraRight.rotation.z, 1.08, 10, dt);
     } else {
-      this.heroRig.torso.rotation.x = THREE.MathUtils.damp(this.heroRig.torso.rotation.x, 0, 10, dt);
       this.heroRig.elytraLeft.rotation.z = THREE.MathUtils.damp(this.heroRig.elytraLeft.rotation.z, -0.18, 10, dt);
       this.heroRig.elytraRight.rotation.z = THREE.MathUtils.damp(this.heroRig.elytraRight.rotation.z, 0.18, 10, dt);
     }
 
-    const speedHoriz = Math.hypot(this.vx, this.vz);
+    // Full articulated limb & knee/elbow pose blending
     this.walkDistance += speedHoriz * dt;
-    if (this.grounded && speedHoriz > 1.2 && this.activeMount === 'none') {
-      const swing = Math.sin(this.walkDistance * 2.4) * 0.65;
-      const halfStep = Math.floor((this.walkDistance * 2.4) / Math.PI);
+    let targetTorsoX = 0;
+    let targetTorsoY = 0.82 + Math.sin(elapsed * 2.1) * 0.015;
+    let targetLeftLeg = 0;
+    let targetRightLeg = 0;
+    let targetLeftKnee = 0.04;
+    let targetRightKnee = 0.04;
+    let targetLeftArm = 0;
+    let targetRightArm = 0;
+    let targetLeftElbow = -0.18;
+    let targetRightElbow = -0.18;
+
+    if (this.activeMount === 'flying_sword') {
+      targetTorsoX = 0.08;
+      targetLeftLeg = -0.12;
+      targetRightLeg = 0.12;
+      targetLeftKnee = 0.22;
+      targetRightKnee = 0.22;
+      targetLeftArm = -0.25;
+      targetRightArm = 0.25;
+    } else if (this.activeMount !== 'none') {
+      targetTorsoY = 0.68;
+      targetLeftLeg = -1.15;
+      targetRightLeg = -1.15;
+      targetLeftKnee = 1.15;
+      targetRightKnee = 1.15;
+      targetLeftArm = -0.68;
+      targetRightArm = -0.68;
+      targetLeftElbow = -0.58;
+      targetRightElbow = -0.58;
+    } else if (this.poseState === 'sleep') {
+      this.heroRig.root.rotation.x = -Math.PI * 0.48;
+      targetTorsoY = 0.42;
+      targetLeftArm = -0.3;
+      targetRightArm = -0.3;
+    } else if (this.poseState === 'sit') {
+      targetTorsoY = 0.68;
+      targetLeftLeg = -1.35;
+      targetRightLeg = -1.35;
+      targetLeftKnee = 1.3;
+      targetRightKnee = 1.3;
+      targetLeftArm = -0.35;
+      targetRightArm = -0.35;
+      targetLeftElbow = -0.45;
+      targetRightElbow = -0.45;
+    } else if (this.poseState === 'swim' || this.poseState === 'dive') {
+      const stroke = elapsed * 5.2;
+      targetTorsoX = this.poseState === 'dive' ? 1.22 : 0.92;
+      targetTorsoY = 0.78;
+      targetLeftLeg = -0.35 + Math.sin(stroke) * 0.45;
+      targetRightLeg = -0.35 - Math.sin(stroke) * 0.45;
+      targetLeftKnee = 0.35;
+      targetRightKnee = 0.35;
+      targetLeftArm = -1.55 + Math.sin(stroke) * 0.95;
+      targetRightArm = -1.55 - Math.sin(stroke) * 0.95;
+      targetLeftElbow = -0.4;
+      targetRightElbow = -0.4;
+    } else if (this.poseState === 'meditate') {
+      targetTorsoY = 0.95 + Math.sin(elapsed * 2.4) * 0.08;
+      targetLeftLeg = -1.1;
+      targetRightLeg = -1.1;
+      targetLeftKnee = 1.25;
+      targetRightKnee = 1.25;
+      targetLeftArm = -0.5;
+      targetRightArm = -0.5;
+      targetLeftElbow = -0.65;
+      targetRightElbow = -0.65;
+    } else if (this.poseState === 'knockback') {
+      targetTorsoX = -0.42;
+      targetLeftArm = -0.9;
+      targetRightArm = -0.9;
+    } else if (speedHoriz > 0.8 && (this.grounded || this.isCrouching)) {
+      const freq = this.isCrouching ? 1.9 : 2.4;
+      const amp = this.isCrouching ? 0.48 : Math.min(0.88, 0.45 + speedHoriz * 0.032);
+      const phase = this.walkDistance * freq;
+      const swing = Math.sin(phase) * amp;
+      const halfStep = Math.floor(phase / Math.PI);
       if (halfStep !== this.lastStrideHalfStep) {
         this.lastStrideHalfStep = halfStep;
-        gameAudio.playFootstep(biomeNow, isSprinting, this.getEquippedArmorCount());
+        const surf = getSurfaceMaterialAt(this.px, this.py, this.pz);
+        gameAudio.playFootstep(surf, isSprinting, this.getEquippedArmorCount());
       }
-      this.heroRig.leftLeg.rotation.x = swing;
-      this.heroRig.rightLeg.rotation.x = -swing;
-      if (this.offHandTimer <= 0) this.heroRig.leftArm.rotation.x = -swing * 0.6;
-      if (this.attackTimer <= 0) this.heroRig.rightArm.rotation.x = swing * 0.6;
-      this.heroRig.torso.position.y = 0.82 + Math.abs(Math.cos(this.walkDistance * 2.4)) * 0.05;
-    } else if (this.isMeditating) {
-      this.heroRig.torso.position.y = 0.95 + Math.sin(elapsed * 2.4) * 0.08;
-      this.heroRig.leftLeg.rotation.x = -1.1;
-      this.heroRig.rightLeg.rotation.x = -1.1;
-      this.heroRig.leftArm.rotation.x = -0.5;
-      this.heroRig.rightArm.rotation.x = -0.5;
-    } else {
-      this.heroRig.leftLeg.rotation.x = THREE.MathUtils.damp(this.heroRig.leftLeg.rotation.x, 0, 10, dt);
-      this.heroRig.rightLeg.rotation.x = THREE.MathUtils.damp(this.heroRig.rightLeg.rotation.x, 0, 10, dt);
-      if (this.offHandTimer <= 0) {
-        this.heroRig.leftArm.rotation.x = THREE.MathUtils.damp(this.heroRig.leftArm.rotation.x, 0, 10, dt);
-      }
+      targetLeftLeg = swing;
+      targetRightLeg = -swing;
+      targetLeftKnee = Math.max(0.08, -Math.cos(phase) * 0.7 + (this.isCrouching ? 0.72 : 0.22));
+      targetRightKnee = Math.max(0.08, Math.cos(phase) * 0.7 + (this.isCrouching ? 0.72 : 0.22));
+      targetLeftArm = -swing * 0.68;
+      targetRightArm = swing * 0.68;
+      targetLeftElbow = -0.35 - Math.abs(swing) * 0.45;
+      targetRightElbow = -0.35 - Math.abs(swing) * 0.45;
+      targetTorsoX = this.isCrouching ? 0.36 : isSprinting ? 0.24 : 0.08;
+      targetTorsoY = (this.isCrouching ? 0.68 : 0.82) + Math.abs(Math.cos(phase)) * 0.055;
+    } else if (this.isCrouching) {
+      targetTorsoX = 0.32;
+      targetTorsoY = 0.68;
+      targetLeftLeg = -0.65;
+      targetRightLeg = -0.65;
+      targetLeftKnee = 0.85;
+      targetRightKnee = 0.85;
+    } else if (!this.grounded && !this.isGliding) {
+      targetTorsoX = 0.14;
+      targetLeftLeg = -0.35;
+      targetRightLeg = 0.25;
+      targetLeftKnee = 0.55;
+      targetRightKnee = 0.35;
+      targetLeftArm = -0.75;
+      targetRightArm = -0.75;
+    } else if (this.poseState === 'injured' || this.poseState === 'exhausted') {
+      targetTorsoX = 0.22;
+      targetLeftArm = -0.18;
+      targetRightArm = 0.12;
+      targetLeftElbow = -0.65;
     }
+
+    if (this.consumeAnimTimer > 0) {
+      targetRightArm = -1.35;
+      targetRightElbow = -1.15;
+    }
+
+    const blend = Math.min(1, dt * 13);
+    if (!this.isGliding) {
+      this.heroRig.torso.rotation.x = THREE.MathUtils.lerp(this.heroRig.torso.rotation.x, targetTorsoX, blend);
+    }
+    this.heroRig.torso.position.y = THREE.MathUtils.lerp(this.heroRig.torso.position.y, targetTorsoY, blend);
+    this.heroRig.leftLeg.rotation.x = THREE.MathUtils.lerp(this.heroRig.leftLeg.rotation.x, targetLeftLeg, blend);
+    this.heroRig.rightLeg.rotation.x = THREE.MathUtils.lerp(this.heroRig.rightLeg.rotation.x, targetRightLeg, blend);
+    this.heroRig.leftKnee.rotation.x = THREE.MathUtils.lerp(this.heroRig.leftKnee.rotation.x, targetLeftKnee, blend);
+    this.heroRig.rightKnee.rotation.x = THREE.MathUtils.lerp(this.heroRig.rightKnee.rotation.x, targetRightKnee, blend);
+    this.heroRig.leftElbow.rotation.x = THREE.MathUtils.lerp(this.heroRig.leftElbow.rotation.x, targetLeftElbow, blend);
+    this.heroRig.rightElbow.rotation.x = THREE.MathUtils.lerp(this.heroRig.rightElbow.rotation.x, targetRightElbow, blend);
 
     if (this.offHandTimer > 0) {
       const op = 1 - this.offHandTimer / 0.28;
       this.heroRig.leftArm.rotation.x = -1.6 + op * 2.4;
+    } else if (this.isBlocking) {
+      this.heroRig.leftArm.rotation.x = -1.15;
+    } else {
+      this.heroRig.leftArm.rotation.x = THREE.MathUtils.lerp(this.heroRig.leftArm.rotation.x, targetLeftArm, blend);
     }
 
     if (this.attackTimer > 0) {
@@ -2455,16 +3501,32 @@ export class AetheriaEngine {
     } else if (this.isBlocking) {
       this.heroRig.rightArm.rotation.x = -1.0;
       this.heroRig.rightArm.rotation.z = 0.7;
-      this.heroRig.leftArm.rotation.x = -1.15;
-    } else if (speedHoriz <= 1.2 && !this.isMeditating) {
-      this.heroRig.rightArm.rotation.x = THREE.MathUtils.damp(this.heroRig.rightArm.rotation.x, 0, 10, dt);
+    } else {
+      this.heroRig.rightArm.rotation.x = THREE.MathUtils.lerp(this.heroRig.rightArm.rotation.x, targetRightArm, blend);
       this.heroRig.rightArm.rotation.z = THREE.MathUtils.damp(this.heroRig.rightArm.rotation.z, 0, 10, dt);
     }
 
-    // Mount & Pet positioning
+    // Active Vehicle/Mount visual articulation (wheels spin, knuckles steer, brake taillights, headlights)
     if (this.mountGroup) {
       this.mountGroup.position.set(this.px, this.py, this.pz);
-      this.mountGroup.rotation.y = this.playerYaw;
+      this.mountGroup.rotation.set(this.vehiclePitch, this.playerYaw, this.vehicleRoll);
+
+      const wheels = this.mountGroup.userData.wheels as THREE.Object3D[] | undefined;
+      if (wheels) {
+        for (const w of wheels) w.rotation.x = this.wheelSpin;
+      }
+      const knuckles = this.mountGroup.userData.frontKnuckles as THREE.Object3D[] | undefined;
+      if (knuckles) {
+        for (const k of knuckles) k.rotation.y = this.vehicleSteer;
+      }
+      const tailMat = this.mountGroup.userData.taillightMat as THREE.MeshStandardMaterial | undefined;
+      if (tailMat) {
+        tailMat.emissiveIntensity = isBraking || isReversing ? 3.2 : this.vehicleHeadlights ? 1.4 : 0.7;
+      }
+      const headMat = this.mountGroup.userData.headlightMat as THREE.MeshStandardMaterial | undefined;
+      if (headMat) {
+        headMat.emissiveIntensity = this.vehicleHeadlights ? 3.0 : 0.8;
+      }
     }
     if (this.petMesh) {
       const targetPetX = this.px - Math.sin(this.playerYaw + 0.8) * 1.6;
@@ -2491,6 +3553,7 @@ export class AetheriaEngine {
   }
 
   private animateNpcs(dt: number, elapsed: number) {
+    const isRainy = this.weather === 'rain' || this.weather === 'thunderstorm';
     for (const npc of NPCS) {
       const entry = this.npcMeshes.get(npc.id);
       if (!entry) continue;
@@ -2510,17 +3573,42 @@ export class AetheriaEngine {
       const dz = targetZ - curZ;
       const dist = Math.hypot(dx, dz);
 
-      const moveStep = Math.min(dist, 2.4 * dt);
+      const walkRate = isRainy ? 3.2 : 2.4;
+      const moveStep = Math.min(dist, walkRate * dt);
       const nx = dist > 0.02 ? curX + (dx / dist) * moveStep : curX;
       const nz = dist > 0.02 ? curZ + (dz / dist) * moveStep : curZ;
       const ny = groundHeightAt(nx, nz);
       entry.mesh.position.set(nx, ny, nz);
 
+      let desiredYaw = entry.yaw;
       if (agent?.speechPartnerId && this.npcMeshes.has(agent.speechPartnerId)) {
         const partner = this.npcMeshes.get(agent.speechPartnerId)!;
-        entry.mesh.rotation.y = Math.atan2(partner.mesh.position.x - nx, partner.mesh.position.z - nz);
+        desiredYaw = Math.atan2(partner.mesh.position.x - nx, partner.mesh.position.z - nz);
       } else if (dist > 0.05) {
-        entry.mesh.rotation.y = Math.atan2(dx, dz);
+        desiredYaw = Math.atan2(dx, dz);
+      }
+      entry.yaw = normalizeAngle(entry.yaw + normalizeAngle(desiredYaw - entry.yaw) * Math.min(1, dt * 8));
+      entry.mesh.rotation.y = entry.yaw;
+
+      const armL = entry.mesh.userData.armL as THREE.Object3D | undefined;
+      const armR = entry.mesh.userData.armR as THREE.Object3D | undefined;
+      const head = entry.mesh.userData.head as THREE.Object3D | undefined;
+      const isMoving = dist > 0.08;
+      if (armL && armR) {
+        if (isMoving) {
+          const swing = Math.sin(elapsed * 6.5 + entry.phase) * 0.55;
+          armL.rotation.x = swing;
+          armR.rotation.x = -swing;
+        } else if (agent?.task === 'forging_weapon' || agent?.task === 'forging_armor' || agent?.task === 'farming' || agent?.task === 'building') {
+          armR.rotation.x = -0.75 + Math.sin(elapsed * 7.0 + entry.phase) * 0.55;
+          armL.rotation.x = -0.35;
+        } else {
+          armL.rotation.x = THREE.MathUtils.damp(armL.rotation.x, 0, 8, dt);
+          armR.rotation.x = THREE.MathUtils.damp(armR.rotation.x, 0, 8, dt);
+        }
+      }
+      if (head && !isMoving) {
+        head.rotation.y = Math.sin(elapsed * 1.1 + entry.phase) * 0.25;
       }
 
       const marker = entry.mesh.getObjectByName('npc_marker');
@@ -2668,7 +3756,19 @@ export class AetheriaEngine {
               this.emitParticles(this.px, this.py + 1.1, this.pz, '#60a5fa', 12, 4.5);
             } else {
               gameAudio.playHurt();
-              this.emitParticles(this.px, this.py + 1.1, this.pz, '#ef4444', 10, 4);
+              if (this.activeMount === 'none') {
+                this.knockbackTimer = 0.24;
+                this.vx += (dx / (distPlayer || 1)) * 5.2;
+                this.vz += (dz / (distPlayer || 1)) * 5.2;
+              }
+              this.emitParticles(
+                this.px,
+                this.py + 1.1,
+                this.pz,
+                this.settings.bloodEffects !== false ? '#ef4444' : '#f59e0b',
+                10,
+                4,
+              );
             }
           }
           enemy.state = 'recover';
@@ -2860,21 +3960,69 @@ export class AetheriaEngine {
     this.camYawVel *= orbDecay;
     this.camPitchVel *= orbDecay;
 
-    const isFirstPerson = this.settings.cameraMode === 'first_person' && this.activeMount === 'none';
+    const isVehicleCockpit = this.activeMount !== 'none' && this.vehicleView === 'cockpit';
+    const isFirstPerson = (this.settings.cameraMode === 'first_person' && this.activeMount === 'none') || isVehicleCockpit;
     this.heroRig.root.visible = !isFirstPerson;
 
-    const shakeAmt = this.trauma * this.trauma * 0.45;
+    const speed = Math.hypot(this.vx, this.vz);
+    // Gentle Third-Person camera auto-follow when player isn't dragging manually
+    if (
+      this.activeMount !== 'none' ||
+      (this.settings.cameraMode === 'third_person' && this.settings.autoFollowCamera !== false)
+    ) {
+      if (!this.isDraggingCamera && speed > 2.2) {
+        const followRate = this.activeMount !== 'none' ? 3.2 : 1.6;
+        const desiredCamYaw = normalizeAngle(this.playerYaw + Math.PI);
+        this.camYaw = normalizeAngle(
+          this.camYaw + normalizeAngle(desiredCamYaw - this.camYaw) * Math.min(1, dt * followRate),
+        );
+      }
+    }
+
+    const shakeAmt = this.settings.cameraShake !== false ? this.trauma * this.trauma * 0.45 : 0;
     const shakeX = (Math.random() - 0.5) * shakeAmt;
     const shakeY = (Math.random() - 0.5) * shakeAmt;
 
     // Speed FOV kick for vehicles/mounts
-    const speed = Math.hypot(this.vx, this.vz);
-    const targetFov = 58 + THREE.MathUtils.clamp((speed - 8) * 0.7, 0, 14);
+    const targetFov = 58 + THREE.MathUtils.clamp((speed - 8) * 0.7, 0, 16);
     this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 6, dt);
     this.camera.updateProjectionMatrix();
 
+    if (isVehicleCockpit) {
+      const cockpitOffsetY =
+        this.activeMount === 'storm_jet'
+          ? 1.62
+          : this.activeMount === 'omega_suv_4x4'
+          ? 1.64
+          : this.activeMount === 'omega_m4_coupe'
+          ? 1.24
+          : this.activeMount === 'aether_moto'
+          ? 1.52
+          : 1.32;
+      const cockpitFwd =
+        this.activeMount === 'storm_jet'
+          ? 1.15
+          : this.activeMount === 'omega_suv_4x4' || this.activeMount === 'omega_m4_coupe'
+          ? 0.95
+          : 0.65;
+      const fwdX = Math.sin(this.playerYaw);
+      const fwdZ = Math.cos(this.playerYaw);
+      this.camPos.set(
+        this.px + fwdX * cockpitFwd + shakeX,
+        this.py + cockpitOffsetY + shakeY,
+        this.pz + fwdZ * cockpitFwd,
+      );
+      this.camera.position.copy(this.camPos);
+      this.camera.lookAt(
+        this.px + fwdX * 14,
+        this.py + cockpitOffsetY - Math.sin(this.vehiclePitch) * 8 - Math.sin(this.camPitch - 0.25) * 4,
+        this.pz + fwdZ * 14,
+      );
+      return;
+    }
+
     if (isFirstPerson) {
-      const eyeY = this.py + 1.62;
+      const eyeY = this.py + (this.isCrouching ? 1.25 : 1.62);
       this.camPos.set(this.px + shakeX, eyeY + shakeY, this.pz);
       this.camera.position.copy(this.camPos);
       const lookX = this.px - Math.sin(this.camYaw) * Math.cos(this.camPitch) * 10;
@@ -2885,8 +4033,13 @@ export class AetheriaEngine {
     }
 
     // Smooth 360° Free Orbit / Third-Person damped camera with terrain & wall pull-in
-    const anchorY = this.py + 1.55;
-    const desiredDist = this.settings.cameraDistance;
+    const anchorY = this.py + (this.activeMount !== 'none' ? 2.1 : 1.55);
+    const desiredDist =
+      this.activeMount === 'storm_jet'
+        ? this.settings.cameraDistance + 3.2
+        : this.activeMount !== 'none'
+        ? this.settings.cameraDistance + 1.6
+        : this.settings.cameraDistance;
     const offX = Math.sin(this.camYaw) * Math.cos(this.camPitch) * desiredDist;
     const offY = Math.sin(this.camPitch) * desiredDist + 1.1;
     const offZ = Math.cos(this.camYaw) * Math.cos(this.camPitch) * desiredDist;
@@ -2941,34 +4094,14 @@ export class AetheriaEngine {
 
   private emitHudSnapshot() {
     let nearbyPrompt: HudSnapshot['nearbyPrompt'] = null;
-    for (const npc of NPCS) {
-      const entry = this.npcMeshes.get(npc.id);
-      if (!entry) continue;
-      if (Math.hypot(entry.mesh.position.x - this.px, entry.mesh.position.z - this.pz) < 4.5) {
-        nearbyPrompt = { kind: 'npc', id: npc.id, label: `Talk to ${npc.name} (${npc.role})` };
-        break;
-      }
-    }
-    if (!nearbyPrompt && this.livingWorld) {
-      for (const plot of this.livingWorld.farms) {
-        if (Math.hypot(plot.x - this.px, plot.z - this.pz) < 4.0) {
-          const actionLabel = !plot.crop
-            ? 'Plant Crop in Farm Plot'
-            : plot.stage === 3
-            ? `Harvest Ripe ${plot.crop.replace('_', ' ')}`
-            : `Water ${plot.crop.replace('_', ' ')}`;
-          nearbyPrompt = { kind: 'farm', id: plot.id, label: actionLabel };
-          break;
-        }
-      }
-    }
-    if (!nearbyPrompt) {
-      for (const node of this.resourceNodes) {
-        if (node.respawnTimer > 0) continue;
-        if (Math.hypot(node.x - this.px, node.z - this.pz) < 4.2) {
-          nearbyPrompt = { kind: 'node', id: node.id, label: `Harvest ${node.templateId.replace('_', ' ')}` };
-          break;
-        }
+    if (this.activeMount === 'none' && !this.isSitting) {
+      const best = resolveNearestInteractable(this.px, this.pz, this.collectInteractableCandidates(), 4.6);
+      if (best) {
+        nearbyPrompt = {
+          kind: best.kind === 'resource' ? 'node' : best.kind,
+          id: best.id,
+          label: best.label,
+        };
       }
     }
 
@@ -3040,6 +4173,13 @@ export class AetheriaEngine {
       isGliding: this.isGliding,
       hasElytra: Boolean(this.equipped?.elytra),
       isMounted: this.activeMount,
+      poseState: this.poseState,
+      vehicleView: this.vehicleView,
+      isSwimming: this.isSwimming,
+      isDiving: this.isDiving,
+      isCrouching: this.isCrouching,
+      isSitting: this.isSitting,
+      headlightsOn: this.vehicleHeadlights,
       nearbyPrompt,
       nearbyBuilding,
       lockedBoss,

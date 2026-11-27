@@ -12,6 +12,7 @@ import {
   createDefaultSave,
   createItemFromTemplate,
 } from './catalog';
+import { createDefaultTvBindings } from './tvRemote';
 import type {
   AscensionPowerId,
   BiomeId,
@@ -24,6 +25,7 @@ import type {
   SaveDataV1,
   SkillUpgrades,
   WeaponType,
+  WeatherType,
 } from './types';
 
 export interface CombatDamageResult {
@@ -132,37 +134,137 @@ export function calculateElementalSkillDamage(params: {
   return Math.round((el.power + params.level * 4) * mult);
 }
 
+export interface WeatherVitalModifier {
+  weather: WeatherType;
+  label: string;
+  effectText: string;
+  tone: 'buff' | 'mixed' | 'debuff';
+  hungerDrainMult: number;
+  thirstDeltaPerSec: number; // positive replenishes hydration (rain)
+  staminaRegenMult: number;
+  qiPerSecBonus: number;
+  manaPerSecBonus: number;
+  tempOffset: number;
+}
+
+export function getWeatherVitalModifiers(weather: WeatherType = 'clear'): WeatherVitalModifier {
+  switch (weather) {
+    case 'clear':
+      return {
+        weather,
+        label: 'Clear Skies',
+        effectText: '+2.5 Qi/s · +2 Mana/s',
+        tone: 'buff',
+        hungerDrainMult: 0.9,
+        thirstDeltaPerSec: 0,
+        staminaRegenMult: 1.1,
+        qiPerSecBonus: 2.5,
+        manaPerSecBonus: 2.0,
+        tempOffset: 1.5,
+      };
+    case 'rain':
+      return {
+        weather,
+        label: 'Monsoon Rain',
+        effectText: '+Hydration · -12% Stam Regen',
+        tone: 'mixed',
+        hungerDrainMult: 1.15,
+        thirstDeltaPerSec: 0.45,
+        staminaRegenMult: 0.88,
+        qiPerSecBonus: 0.6,
+        manaPerSecBonus: 1.5,
+        tempOffset: -3.5,
+      };
+    case 'thunderstorm':
+      return {
+        weather,
+        label: 'Thunderstorm',
+        effectText: '+45% Hunger Drain · -25% Stam',
+        tone: 'debuff',
+        hungerDrainMult: 1.45,
+        thirstDeltaPerSec: 0.25,
+        staminaRegenMult: 0.75,
+        qiPerSecBonus: 0,
+        manaPerSecBonus: 3.0,
+        tempOffset: -5.5,
+      };
+    case 'snow':
+      return {
+        weather,
+        label: 'Blizzard Snow',
+        effectText: 'Cold -11°C · +55% Hunger Burn',
+        tone: 'debuff',
+        hungerDrainMult: 1.55,
+        thirstDeltaPerSec: -0.05,
+        staminaRegenMult: 0.78,
+        qiPerSecBonus: 0,
+        manaPerSecBonus: 0.5,
+        tempOffset: -11.0,
+      };
+    case 'aurora':
+      return {
+        weather,
+        label: 'Celestial Aurora',
+        effectText: '+6 Qi/s · +5 Mana/s · +25% Stam',
+        tone: 'buff',
+        hungerDrainMult: 0.8,
+        thirstDeltaPerSec: 0.05,
+        staminaRegenMult: 1.25,
+        qiPerSecBonus: 6.0,
+        manaPerSecBonus: 5.0,
+        tempOffset: 2.0,
+      };
+  }
+}
+
 export function tickSurvivalVitals(
   vitals: PlayerVitals,
   biome: BiomeId,
   dt: number,
-  options: { isSprinting: boolean; isMeditating: boolean; nearCampfire: boolean },
+  options: {
+    isSprinting: boolean;
+    isMeditating: boolean;
+    nearCampfire: boolean;
+    weather?: WeatherType;
+  },
 ): PlayerVitals {
   const next = { ...vitals };
-  const targetTemp = options.nearCampfire ? 24 : BIOMES[biome].ambientTemp;
+  const weatherMod = getWeatherVitalModifiers(options.weather ?? 'clear');
+  const targetTemp = options.nearCampfire
+    ? Math.max(22, 24 + weatherMod.tempOffset * 0.2)
+    : BIOMES[biome].ambientTemp + weatherMod.tempOffset;
   next.temperature += (targetTemp - next.temperature) * Math.min(1, dt * 0.45);
 
-  // Hunger & Thirst gradual drain
-  next.hunger = Math.max(0, next.hunger - dt * 0.16);
-  const thirstRate = biome === 'ember' ? 0.36 : 0.2;
-  next.thirst = Math.max(0, next.thirst - dt * thirstRate);
+  // Hunger & Thirst gradual drain/replenish modulated by dynamic weather
+  next.hunger = Math.max(0, next.hunger - dt * 0.16 * weatherMod.hungerDrainMult);
+  const baseThirstRate = biome === 'ember' ? 0.36 : 0.2;
+  next.thirst = Math.max(
+    0,
+    Math.min(100, next.thirst - dt * baseThirstRate + dt * weatherMod.thirstDeltaPerSec),
+  );
 
-  // Stamina regeneration / drain (Biology homeostasis: well-nourished travelers recover +20% faster)
+  // Stamina regeneration / drain (Biology homeostasis + Weather modifier)
   const metabolicBonus = next.hunger >= 60 && next.thirst >= 60 ? 1.2 : 1.0;
   if (options.isSprinting) {
     next.stamina = Math.max(0, next.stamina - dt * 16);
   } else {
-    next.stamina = Math.min(next.maxStamina, next.stamina + dt * 20 * metabolicBonus);
+    next.stamina = Math.min(
+      next.maxStamina,
+      next.stamina + dt * 20 * metabolicBonus * weatherMod.staminaRegenMult,
+    );
   }
 
-  // Mana & Qi regeneration
+  // Mana & Qi regeneration (enhanced during Clear Skies and Celestial Aurora)
   const chronosBonus = (next.skillUpgrades?.chronos ?? 0) * 0.8;
-  const manaRegen = (options.isMeditating ? 26 : 6.5) + chronosBonus;
+  const manaRegen = (options.isMeditating ? 26 : 6.5) + chronosBonus + weatherMod.manaPerSecBonus;
   next.mana = Math.min(next.maxMana, next.mana + dt * manaRegen);
 
+  const passiveQi = weatherMod.qiPerSecBonus;
   if (options.isMeditating) {
-    next.qi = Math.min(next.qiRequired * 2, next.qi + dt * 22);
+    next.qi = Math.min(next.qiRequired * 2, next.qi + dt * (22 + passiveQi));
     next.hp = Math.min(next.maxHp, next.hp + dt * 12);
+  } else if (passiveQi > 0) {
+    next.qi = Math.min(next.qiRequired * 2, next.qi + dt * passiveQi);
   }
 
   // Extreme cold/heat or starvation hazard damage
@@ -769,7 +871,14 @@ export function validateAndRecoverSave(raw: unknown): {
         ...fallback.settings,
         ...(obj.settings ?? {}),
         keybinds: { ...fallback.settings.keybinds, ...(obj.settings?.keybinds ?? {}) },
+        tvBindings: {
+          ...createDefaultTvBindings(obj.settings?.tvRemotePreset ?? fallback.settings.tvRemotePreset ?? 'standard_5key'),
+          ...(obj.settings?.tvBindings ?? {}),
+        },
       },
+      unlockedMounts: Array.isArray(obj.unlockedMounts)
+        ? Array.from(new Set([...fallback.unlockedMounts, ...obj.unlockedMounts]))
+        : fallback.unlockedMounts,
       inventory: fixedInventory,
       storage: fixedStorage,
       livingWorld,

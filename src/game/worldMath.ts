@@ -127,12 +127,55 @@ export function groundHeightAt(x: number, z: number): number {
   return h;
 }
 
+export const SUSPENSION_BRIDGE = {
+  xMin: -5.2,
+  xMax: 5.2,
+  zMin: 16,
+  zMax: 41,
+  deckY: 2.35,
+  archRise: 1.05,
+};
+
+export const RIVER_DOCK = {
+  xMin: 11,
+  xMax: 21,
+  zMin: 26,
+  zMax: 34,
+  deckY: -0.45,
+};
+
+export function bridgeDeckHeightAt(x: number, z: number): number | null {
+  if (x < SUSPENSION_BRIDGE.xMin || x > SUSPENSION_BRIDGE.xMax) return null;
+  if (z < SUSPENSION_BRIDGE.zMin || z > SUSPENSION_BRIDGE.zMax) return null;
+  const spanT = (z - SUSPENSION_BRIDGE.zMin) / (SUSPENSION_BRIDGE.zMax - SUSPENSION_BRIDGE.zMin);
+  return SUSPENSION_BRIDGE.deckY + Math.sin(spanT * Math.PI) * SUSPENSION_BRIDGE.archRise;
+}
+
 /**
- * Checks whether the player or an entity is standing above a floating Celestial Island
- * and returns the island surface height if within horizontal bounds and near/above it.
+ * Checks whether the player or an entity is standing above a floating Celestial Island,
+ * the Canyon Suspension Bridge, or the South River Dock and returns support height.
  */
 export function getSupportHeightAt(x: number, y: number, z: number): number {
   let best = groundHeightAt(x, z);
+
+  // Suspension Bridge over the Southern River
+  const bridgeY = bridgeDeckHeightAt(x, z);
+  if (bridgeY !== null && y >= bridgeY - 2.0 && bridgeY > best) {
+    best = bridgeY;
+  }
+
+  // South River Timber Dock
+  if (
+    x >= RIVER_DOCK.xMin &&
+    x <= RIVER_DOCK.xMax &&
+    z >= RIVER_DOCK.zMin &&
+    z <= RIVER_DOCK.zMax &&
+    y >= RIVER_DOCK.deckY - 1.5 &&
+    RIVER_DOCK.deckY > best
+  ) {
+    best = RIVER_DOCK.deckY;
+  }
+
   for (const isl of FLOATING_ISLANDS) {
     const d = Math.hypot(x - isl.x, z - isl.z);
     if (d <= isl.radius && y >= isl.y - 2.2) {
@@ -140,6 +183,50 @@ export function getSupportHeightAt(x: number, y: number, z: number): number {
     }
   }
   return best;
+}
+
+/**
+ * Returns water depth (> 0 means submerged below WATER_LEVEL) ignoring bridges/docks above water.
+ */
+export function waterDepthAt(x: number, z: number): number {
+  const ground = groundHeightAt(x, z);
+  return Math.max(0, WATER_LEVEL - ground);
+}
+
+/**
+ * Resolves physical surface material under (x, y, z) for footsteps, vehicle traction, and splashes.
+ */
+export function getSurfaceMaterialAt(
+  x: number,
+  y: number,
+  z: number,
+): 'grass' | 'dirt' | 'stone' | 'wood' | 'water' | 'snow' | 'ice' {
+  const bridgeY = bridgeDeckHeightAt(x, z);
+  if (bridgeY !== null && Math.abs(y - bridgeY) < 1.2) return 'wood';
+  if (
+    x >= RIVER_DOCK.xMin &&
+    x <= RIVER_DOCK.xMax &&
+    z >= RIVER_DOCK.zMin &&
+    z <= RIVER_DOCK.zMax &&
+    Math.abs(y - RIVER_DOCK.deckY) < 1.1
+  ) {
+    return 'wood';
+  }
+  if (y < WATER_LEVEL - 0.12 && groundHeightAt(x, z) < WATER_LEVEL - 0.25) {
+    return 'water';
+  }
+  const biome = getBiomeAt(x, z);
+  if (biome === 'frostfall') {
+    const dLake = Math.hypot(x + 74, z + 52);
+    return dLake < 14 ? 'ice' : 'snow';
+  }
+  if (biome === 'celestial' || biome === 'abyssal') return 'stone';
+  if (biome === 'ember') return 'dirt';
+  // Plaza & main roads near center
+  const distOrigin = Math.hypot(x, z);
+  if (distOrigin < 14) return 'stone';
+  if (Math.abs(x) < 4.5 && z > -24 && z < 44) return 'dirt';
+  return 'grass';
 }
 
 export interface LandmarkPoint {
@@ -152,6 +239,8 @@ export interface LandmarkPoint {
 
 export const LANDMARKS: LandmarkPoint[] = [
   { id: 'lm_sanctum', name: 'Verdant Sanctum Plaza', biome: 'verdant', x: 0, z: 0 },
+  { id: 'lm_bridge', name: 'Aether Suspension Bridge', biome: 'verdant', x: 0, z: 28 },
+  { id: 'lm_dock', name: 'South River Boat Dock', biome: 'verdant', x: 16, z: 30 },
   { id: 'lm_frost_spire', name: 'Frostfall Mirror Shrine', biome: 'frostfall', x: -74, z: -52 },
   { id: 'lm_ember_caldera', name: 'Ember Caldera Forge', biome: 'ember', x: 78, z: -55 },
   { id: 'lm_celestial_gate', name: 'Celestial Ascent Arch', biome: 'celestial', x: 0, z: -78 },

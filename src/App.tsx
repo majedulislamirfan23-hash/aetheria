@@ -45,6 +45,14 @@ import {
   upgradeSkillStat,
   validateAndRecoverSave,
 } from './game/rules';
+import {
+  type RectCandidate,
+  createDefaultTvBindings,
+  findNextSpatialFocusable,
+  isTvDirectionKey,
+  normalizeTvRemoteKey,
+  resolveTvActionForKey,
+} from './game/tvRemote';
 import type {
   AscensionPowerId,
   BiomeId,
@@ -99,6 +107,10 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     return params.get('autostart') === '1' ? 'playing' : 'title';
   });
+  const [showStudioIntro, setShowStudioIntro] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('autostart') !== '1';
+  });
   const [isVictory, setIsVictory] = useState(false);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [worldHubTab, setWorldHubTab] = useState<WorldHubTab>('map');
@@ -107,6 +119,8 @@ export default function App() {
   const [oracleNpcMeta, setOracleNpcMeta] = useState<{ id: string; name: string; role: string } | null>(null);
   const [activeNpc, setActiveNpc] = useState<NpcDefinition | null>(null);
   const [selectedBuildKind, setSelectedBuildKind] = useState<BuildingPieceKind | null>(null);
+  const [tvHudFocus, setTvHudFocus] = useState(false);
+  const [focusTvSection, setFocusTvSection] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const [hud, setHud] = useState<HudSnapshot>(() => ({
@@ -129,6 +143,13 @@ export default function App() {
     isGliding: false,
     hasElytra: Boolean(initialRef.current!.save.equipped.elytra),
     isMounted: initialRef.current!.save.activeMount,
+    poseState: 'idle',
+    vehicleView: 'exterior',
+    isSwimming: false,
+    isDiving: false,
+    isCrouching: false,
+    isSitting: false,
+    headlightsOn: false,
     nearbyPrompt: null,
     nearbyBuilding: null,
     lockedBoss: null,
@@ -166,6 +187,24 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  // Auto-advance REIXARO STUDIO intro splash after the first painted WebGL frame
+  useEffect(() => {
+    if (!showStudioIntro) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    let timer = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        timer = window.setTimeout(() => setShowStudioIntro(false), 2400);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      window.clearTimeout(timer);
+    };
+  }, [showStudioIntro]);
+
   const persistSave = useCallback((nextSave: SaveDataV1) => {
     try {
       const pos = engineRef.current?.getPosition() ?? nextSave.position;
@@ -186,6 +225,17 @@ export default function App() {
     document.body.dataset.state = gameState;
     engineRef.current?.setGameState(activeModal ? 'paused' : gameState);
   }, [gameState, activeModal]);
+
+  // Sync TV Mode class, engine HUD focus lock, and clear HUD cursor outside gameplay
+  useEffect(() => {
+    const tvOn = Boolean(save.settings.tvMode);
+    document.body.classList.toggle('tv-mode', tvOn);
+    document.body.dataset.tvMode = tvOn ? '1' : '0';
+    if (!tvOn || gameState !== 'playing' || activeModal || activeNpc) {
+      if (tvHudFocus) setTvHudFocus(false);
+    }
+    engineRef.current?.setTvHudFocusLock(tvOn && tvHudFocus && gameState === 'playing' && !activeModal);
+  }, [save.settings.tvMode, tvHudFocus, gameState, activeModal, activeNpc]);
 
   // Sync studio mode camera
   useEffect(() => {
@@ -465,11 +515,34 @@ export default function App() {
               offHand: item.quantity > 1 ? { ...item, quantity: item.quantity - 1 } : null,
             };
             gameAudio.playPickup();
+            engineRef.current?.playConsumeAnimation();
             engineRef.current?.updateVitals(nextVitals);
             engineRef.current?.updateEquipment(nextEq);
             showToast(`Used Off-Hand ${item.name}`);
             return { ...prev, vitals: nextVitals, equipped: nextEq };
           });
+        },
+        onMountChanged: (nextMount) => {
+          setSave((prev) => ({ ...prev, activeMount: nextMount }));
+        },
+        onRestAdvanceTime: (hours, healPct) => {
+          setSave((prev) => {
+            const nextHp = Math.min(
+              prev.vitals.maxHp,
+              prev.vitals.hp + Math.round(prev.vitals.maxHp * healPct),
+            );
+            const nextVitals = {
+              ...prev.vitals,
+              hp: nextHp,
+              stamina: prev.vitals.maxStamina,
+              mana: prev.vitals.maxMana,
+            };
+            engineRef.current?.updateVitals(nextVitals);
+            const updated = { ...prev, vitals: nextVitals };
+            persistSave(updated);
+            return updated;
+          });
+          showToast(`Rested cleanly (+${hours}h, Health & Stamina Restored)`);
         },
       },
       s.equipped,
@@ -519,6 +592,7 @@ export default function App() {
           isSprinting: false,
           isMeditating: currentHud.isMeditating,
           nearCampfire,
+          weather: currentHud.weather,
         });
         engineRef.current?.updateVitals(nextVitals);
         const updated = {
@@ -595,9 +669,18 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
 
-      if (gameStateRef.current === 'title' && (e.code === 'Enter' || e.code === 'Space') && !activeModal) {
+      if (
+        gameStateRef.current === 'title' &&
+        (e.code === 'Enter' || e.code === 'Space') &&
+        !activeModal &&
+        !saveRef.current.settings.tvMode
+      ) {
         e.preventDefault();
-        startGame();
+        if (showStudioIntro) {
+          setShowStudioIntro(false);
+        } else {
+          startGame();
+        }
         return;
       }
 
@@ -633,18 +716,211 @@ export default function App() {
       } else if (e.code === 'KeyU' && hudRef.current.nearbyBuilding) {
         handleUpgradeBuilding(hudRef.current.nearbyBuilding.id);
       } else if (e.code === 'KeyV') {
-        setSave((prev) => {
-          const nextMount: MountVehicleType = prev.activeMount === 'none' ? 'omega_m4_coupe' : 'none';
-          engineRef.current?.setMount(nextMount);
-          return { ...prev, activeMount: nextMount };
-        });
+        if (saveRef.current.activeMount !== 'none') {
+          engineRef.current?.exitCurrentVehicleOrMount();
+          setSave((prev) => ({ ...prev, activeMount: 'none' }));
+        } else {
+          engineRef.current?.setMount('omega_suv_4x4');
+          setSave((prev) => ({ ...prev, activeMount: 'omega_suv_4x4' }));
+        }
       } else if (e.code === 'KeyX') {
         engineRef.current?.triggerAction('meditate');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeModal, activeNpc, startGame, handleSwapHands, handleUpgradeBuilding]);
+  }, [activeModal, activeNpc, showStudioIntro, startGame, handleSwapHands, handleUpgradeBuilding]);
+
+  // Universal TV Remote Controller (D-Pad Spatial Navigation + Adjustable Action Mapping)
+  useEffect(() => {
+    if (!save.settings.tvMode) return;
+
+    const getVisibleFocusables = (): HTMLElement[] => {
+      const scopeRoot =
+        activeNpc && !activeModal
+          ? document.querySelector('.fixed.z-30')
+          : gameState === 'playing' && tvHudFocus && !activeModal
+          ? document.querySelector('.fixed.z-10')
+          : document.body;
+      const root = scopeRoot ?? document.body;
+      const nodes = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), select:not([disabled]), input:not([disabled]):not([type="hidden"]), a[href], [tabindex="0"]',
+        ),
+      );
+      return nodes.filter((el) => {
+        if (el.offsetParent === null && window.getComputedStyle(el).position !== 'fixed') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+    };
+
+    const onTvKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[data-tv-capturing="true"]')) return;
+
+      const norm = normalizeTvRemoteKey(e);
+      const bindings =
+        saveRef.current.settings.tvBindings ??
+        createDefaultTvBindings(saveRef.current.settings.tvRemotePreset ?? 'standard_5key');
+
+      if (gameStateRef.current === 'title' && showStudioIntro) {
+        if (norm === 'Enter' || norm === 'Space' || norm === 'Backspace' || norm === 'Escape') {
+          e.preventDefault();
+          setShowStudioIntro(false);
+        }
+        return;
+      }
+
+      const inUiNavigation =
+        gameStateRef.current !== 'playing' || Boolean(activeModal) || Boolean(activeNpc) || tvHudFocus;
+
+      if (inUiNavigation) {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag === 'TEXTAREA' || (tag === 'INPUT' && (e.target as HTMLInputElement).type === 'text')) {
+          if (norm !== 'Escape' && norm !== 'Backspace') return;
+        }
+
+        const dir = isTvDirectionKey(norm);
+        if (dir) {
+          if (
+            tag === 'INPUT' &&
+            (e.target as HTMLInputElement).type === 'range' &&
+            (dir === 'left' || dir === 'right')
+          ) {
+            return;
+          }
+          if (tag === 'SELECT' && (dir === 'up' || dir === 'down')) {
+            return;
+          }
+          const elements = getVisibleFocusables();
+          if (elements.length === 0) return;
+          e.preventDefault();
+          const activeEl =
+            document.activeElement instanceof HTMLElement && elements.includes(document.activeElement)
+              ? document.activeElement
+              : null;
+          const idMap = new Map<string, HTMLElement>();
+          const candidates: RectCandidate[] = elements.map((el, idx) => {
+            const id = `tv_cand_${idx}`;
+            idMap.set(id, el);
+            const r = el.getBoundingClientRect();
+            return { id, left: r.left, top: r.top, width: r.width, height: r.height };
+          });
+          const activeEntry = activeEl
+            ? Array.from(idMap.entries()).find(([, node]) => node === activeEl)
+            : null;
+          const currentCand = activeEntry
+            ? candidates.find((c) => c.id === activeEntry[0]) ?? null
+            : null;
+          const next = findNextSpatialFocusable(currentCand, candidates, dir);
+          const targetEl = next
+            ? idMap.get(next.id)
+            : activeEl ?? elements.find((el) => el.dataset.start === 'true') ?? elements[0];
+          if (targetEl) {
+            targetEl.focus();
+            targetEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          }
+          return;
+        }
+
+        if (norm === 'Enter') {
+          const activeEl = document.activeElement;
+          if (activeEl instanceof HTMLElement && activeEl !== document.body) {
+            if (activeEl.tagName === 'SELECT') return;
+            e.preventDefault();
+            activeEl.click();
+          } else {
+            const elements = getVisibleFocusables();
+            const first = elements.find((el) => el.dataset.start === 'true') ?? elements[0];
+            if (first) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+          return;
+        }
+
+        const tvAct = resolveTvActionForKey(norm, bindings);
+        if (norm === 'Backspace' || norm === 'Escape' || tvAct === 'pause') {
+          e.preventDefault();
+          if (tvHudFocus) {
+            setTvHudFocus(false);
+          } else if (activeNpc) {
+            setActiveNpc(null);
+          } else if (activeModal) {
+            setActiveModal(null);
+            setFocusTvSection(false);
+          } else if (gameStateRef.current === 'paused') {
+            setGameState('playing');
+          }
+          return;
+        }
+
+        if (tvHudFocus && tvAct === 'hud_focus') {
+          e.preventDefault();
+          setTvHudFocus(false);
+        }
+        return;
+      }
+
+      // Active 3D Gameplay Mode via TV Remote
+      if (isTvDirectionKey(norm)) return;
+
+      const tvAction = resolveTvActionForKey(norm, bindings);
+      if (!tvAction) return;
+
+      if (tvAction === 'hud_focus') {
+        e.preventDefault();
+        setTvHudFocus(true);
+        window.requestAnimationFrame(() => {
+          const firstHudBtn = document.querySelector<HTMLElement>('.fixed.z-10 button');
+          firstHudBtn?.focus();
+        });
+        return;
+      }
+      if (tvAction === 'pause') {
+        e.preventDefault();
+        setGameState('paused');
+        return;
+      }
+      if (tvAction === 'mount') {
+        e.preventDefault();
+        if (saveRef.current.activeMount !== 'none') {
+          engineRef.current?.exitCurrentVehicleOrMount();
+          setSave((prev) => ({ ...prev, activeMount: 'none' }));
+        } else {
+          engineRef.current?.setMount('omega_suv_4x4');
+          setSave((prev) => ({ ...prev, activeMount: 'omega_suv_4x4' }));
+        }
+        return;
+      }
+      if (tvAction === 'camera') {
+        e.preventDefault();
+        setSave((prev) => {
+          const order: GameSettings['cameraMode'][] = ['free_orbit', 'third_person', 'first_person'];
+          const idx = order.indexOf(prev.settings.cameraMode);
+          const nextMode = order[(idx + 1) % order.length];
+          const nextSettings = { ...prev.settings, cameraMode: nextMode };
+          engineRef.current?.updateSettings(nextSettings);
+          showToast(
+            nextMode === 'free_orbit'
+              ? 'Camera: 360° Free Orbit'
+              : nextMode === 'third_person'
+              ? 'Camera: Third-Person Orbit'
+              : 'Camera: First-Person',
+          );
+          return { ...prev, settings: nextSettings };
+        });
+        return;
+      }
+
+      e.preventDefault();
+      engineRef.current?.triggerAction(tvAction);
+    };
+
+    window.addEventListener('keydown', onTvKeyDown);
+    return () => window.removeEventListener('keydown', onTvKeyDown);
+  }, [save.settings.tvMode, activeModal, activeNpc, tvHudFocus, gameState, showStudioIntro, showToast]);
 
   const handleCharacterChange = (nextChar: CharacterCustomization) => {
     setSave((prev) => {
@@ -686,6 +962,7 @@ export default function App() {
           nextInv[slotIdx] = null;
         }
         gameAudio.playPickup();
+        engineRef.current?.playConsumeAnimation();
         showToast(`Used ${item.name}`);
       } else if (item.category === 'building' && item.buildKind) {
         setSelectedBuildKind(item.buildKind);
@@ -811,8 +1088,21 @@ export default function App() {
           unreadMailCount={unreadMailCount}
           hudProfile={activeHudProfile}
           muted={save.settings.muted}
+          minimalHud={save.settings.minimalHud ?? false}
           buildActive={selectedBuildKind !== null}
           cameraMode={save.settings.cameraMode}
+          tvMode={save.settings.tvMode ?? false}
+          tvHudFocus={tvHudFocus}
+          tvOverscanPadding={save.settings.tvOverscanPadding ?? 14}
+          tvBindings={save.settings.tvBindings}
+          onToggleTvHudFocus={() => setTvHudFocus((v) => !v)}
+          onToggleMinimalHud={() => {
+            setSave((prev) => {
+              const nextSettings = { ...prev.settings, minimalHud: !(prev.settings.minimalHud ?? false) };
+              persistSave({ ...prev, settings: nextSettings });
+              return { ...prev, settings: nextSettings };
+            });
+          }}
           onAction={(act) => engineRef.current?.triggerAction(act)}
           onUseHotbarSlot={(idx) => {
             setSave((prev) => ({ ...prev, hotbarIndex: idx }));
@@ -821,12 +1111,13 @@ export default function App() {
           onSwapHands={handleSwapHands}
           onUpgradeNearbyBuilding={handleUpgradeBuilding}
           onToggleMount={() => {
-            setSave((prev) => {
-              const nextMount: MountVehicleType =
-                prev.activeMount === 'none' ? 'omega_m4_coupe' : 'none';
-              engineRef.current?.setMount(nextMount);
-              return { ...prev, activeMount: nextMount };
-            });
+            if (saveRef.current.activeMount !== 'none') {
+              engineRef.current?.exitCurrentVehicleOrMount();
+              setSave((prev) => ({ ...prev, activeMount: 'none' }));
+            } else {
+              engineRef.current?.setMount('omega_suv_4x4');
+              setSave((prev) => ({ ...prev, activeMount: 'omega_suv_4x4' }));
+            }
           }}
           onCycleCameraMode={() => {
             setSave((prev) => {
@@ -894,6 +1185,7 @@ export default function App() {
       {!activeModal && (
         <TitleOverlay
           gameState={gameState}
+          showStudioIntro={showStudioIntro}
           hasExistingSave={hasExistingSave}
           playerName={save.character.name}
           realmName={currentRealmMeta.name}
@@ -901,9 +1193,37 @@ export default function App() {
           killCount={save.killCount}
           bossesDefeated={save.defeatedBosses.length}
           isVictory={isVictory}
+          tvMode={save.settings.tvMode ?? false}
+          onToggleTvMode={() => {
+            setSave((prev) => {
+              const nextTv = !(prev.settings.tvMode ?? false);
+              const nextSettings: GameSettings = {
+                ...prev.settings,
+                tvMode: nextTv,
+                tvBindings:
+                  prev.settings.tvBindings ??
+                  createDefaultTvBindings(prev.settings.tvRemotePreset ?? 'standard_5key'),
+              };
+              engineRef.current?.updateSettings(nextSettings);
+              persistSave({ ...prev, settings: nextSettings });
+              showToast(
+                nextTv
+                  ? 'TV Mode Enabled — Use any TV remote D-Pad & OK button!'
+                  : 'TV Mode Disabled',
+              );
+              return { ...prev, settings: nextSettings };
+            });
+          }}
+          onOpenTvSettings={() => {
+            setFocusTvSection(true);
+            setWorldHubTab('settings');
+            setActiveModal('world_hub');
+          }}
+          onSkipIntro={() => setShowStudioIntro(false)}
           onStartGame={startGame}
           onOpenStudio={() => setActiveModal('studio')}
           onOpenSettings={() => {
+            setFocusTvSection(false);
             setWorldHubTab('settings');
             setActiveModal('world_hub');
           }}
@@ -1708,7 +2028,21 @@ export default function App() {
             showToast('Save data reset.');
           }}
           onNotify={showToast}
-          onClose={() => setActiveModal(null)}
+          onRespawnVehicles={() => {
+            engineRef.current?.respawnAllVehicles();
+            setSave((prev) => ({ ...prev, activeMount: 'none' }));
+            showToast('World vehicles respawned at Plaza & River Dock.');
+          }}
+          currentWeather={hud.weather}
+          onSetWeather={(w) => {
+            engineRef.current?.setWeather(w);
+            showToast(`Weather shifted to ${w.toUpperCase()}`);
+          }}
+          initialFocusTv={focusTvSection}
+          onClose={() => {
+            setFocusTvSection(false);
+            setActiveModal(null);
+          }}
         />
       )}
 

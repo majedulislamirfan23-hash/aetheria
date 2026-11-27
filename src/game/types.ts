@@ -104,6 +104,8 @@ export type HairStyle = 'spiky' | 'flowing' | 'ponytail' | 'twin_tails' | 'cropp
 export type OutfitStyle = 'shinobi_cloak' | 'celestial_robe' | 'vanguard_plate' | 'abyssal_coat';
 
 export interface CharacterCustomization {
+  heroId?: string;
+  aiSummary?: string;
   name: string;
   title: string;
   gender: GenderOption;
@@ -181,8 +183,86 @@ export type MountVehicleType =
   | 'flying_sword'
   | 'dragon'
   | 'omega_m4_coupe'
+  | 'omega_suv_4x4'
+  | 'aether_moto'
+  | 'storm_jet'
+  | 'wave_speedboat'
   | 'astral_skiff'
   | 'sky_galleon';
+
+export type VehicleViewMode = 'exterior' | 'cockpit';
+
+export type SurfaceMaterial = 'grass' | 'dirt' | 'stone' | 'wood' | 'water' | 'snow' | 'ice';
+
+export type PlayerPoseState =
+  | 'idle'
+  | 'walk'
+  | 'walk_back'
+  | 'strafe'
+  | 'jog'
+  | 'run'
+  | 'sprint'
+  | 'stop'
+  | 'turn_left'
+  | 'turn_right'
+  | 'jump'
+  | 'fall'
+  | 'land'
+  | 'roll'
+  | 'crouch'
+  | 'sneak'
+  | 'climb'
+  | 'swim'
+  | 'dive'
+  | 'water_exit'
+  | 'sit'
+  | 'sleep'
+  | 'heal'
+  | 'eat_drink'
+  | 'interact'
+  | 'gather'
+  | 'knockback'
+  | 'recover'
+  | 'injured'
+  | 'exhausted'
+  | 'glide'
+  | 'meditate'
+  | 'riding_mount'
+  | 'driving'
+  | 'riding_bike'
+  | 'piloting_jet'
+  | 'piloting_boat';
+
+export interface WorldVehicleState {
+  id: string;
+  kind: MountVehicleType;
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  roll: number;
+  speed: number;
+  steerAngle: number;
+  headlightsOn: boolean;
+  doorOpen: number; // 0..1 animation factor
+  occupant: 'none' | 'player';
+  homeX: number;
+  homeZ: number;
+  homeYaw: number;
+}
+
+export interface WorldPropInteractable {
+  id: string;
+  kind: 'door' | 'chair' | 'bed' | 'dock' | 'airstrip';
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  isOpen?: boolean;
+}
 
 export type PetType = 'none' | 'spirit_fox' | 'ember_drake' | 'celestial_owl';
 
@@ -233,6 +313,7 @@ export type VendorRole =
 export interface NpcDefinition {
   id: string;
   name: string;
+  gender?: GenderOption;
   role:
     | 'Scholar'
     | 'Weaver'
@@ -357,6 +438,26 @@ export interface QuestProgress {
 
 export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
 
+export type TvRemotePreset =
+  | 'standard_5key'
+  | 'android_tv'
+  | 'smart_tv_color'
+  | 'numpad_tv';
+
+export type TvRemoteAction =
+  | 'attack'
+  | 'jump'
+  | 'interact'
+  | 'offhand'
+  | 'dodge'
+  | 'skill1'
+  | 'skill2'
+  | 'ultimate'
+  | 'mount'
+  | 'camera'
+  | 'hud_focus'
+  | 'pause';
+
 export interface GameSettings {
   graphicsPreset: GraphicsPreset;
   resolutionScale: number;
@@ -369,9 +470,20 @@ export interface GameSettings {
   cameraDistance: number;
   cameraSensitivity: number;
   cameraSmoothness?: number;
+  autoFollowCamera?: boolean;
+  cameraShake?: boolean;
+  bloodEffects?: boolean;
+  grassDensity?: 'low' | 'medium' | 'high';
   musicVolume: number;
+  ambientVolume?: number;
   soundVolume: number;
   muted: boolean;
+  minimalHud?: boolean;
+  tvMode?: boolean;
+  tvRemotePreset?: TvRemotePreset;
+  tvOverscanPadding?: number;
+  tvDpadTurnSpeed?: number;
+  tvBindings?: Record<TvRemoteAction, string>;
   joystickSize: number;
   keybinds: {
     attack: string;

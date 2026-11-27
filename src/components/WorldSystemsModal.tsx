@@ -22,6 +22,14 @@ import {
   getBiomeBiologyProfile,
   getTerrainTraction,
 } from '../game/rules';
+import {
+  TV_REMOTE_ACTION_LABELS,
+  TV_REMOTE_KEY_CHOICES,
+  TV_REMOTE_PRESETS,
+  createDefaultTvBindings,
+  formatTvKeyLabel,
+  normalizeTvRemoteKey,
+} from '../game/tvRemote';
 import type {
   BuildingPieceKind,
   CharacterCustomization,
@@ -36,10 +44,20 @@ import type {
   PetType,
   PlacedBuilding,
   PlayerVitals,
+  TvRemoteAction,
+  TvRemotePreset,
   VendorRole,
+  WeatherType,
 } from '../game/types';
 import { LANDMARKS, sampleTerrainCalculus } from '../game/worldMath';
-import { DownloadHtml5Button, PWAInstallButton } from './PWAInstallControls';
+import {
+  DownloadHtml5Button,
+  DownloadItchBundleButton,
+  DownloadSingleSrcButton,
+  DownloadSourceZipButton,
+  PWAInstallButton,
+  ShareGameButton,
+} from './PWAInstallControls';
 
 export type WorldHubTab =
   | 'map'
@@ -116,6 +134,10 @@ interface WorldSystemsModalProps {
   onImportSaveJson: (raw: string) => void;
   onResetSave: () => void;
   onNotify?: (msg: string) => void;
+  onRespawnVehicles?: () => void;
+  currentWeather?: WeatherType;
+  onSetWeather?: (weather: WeatherType) => void;
+  initialFocusTv?: boolean;
   onClose: () => void;
 }
 
@@ -174,6 +196,10 @@ export const WorldSystemsModal: React.FC<WorldSystemsModalProps> = ({
   onImportSaveJson,
   onResetSave,
   onNotify,
+  onRespawnVehicles,
+  currentWeather = 'clear',
+  onSetWeather,
+  initialFocusTv = false,
   onClose,
 }) => {
   const [tab, setTab] = useState<WorldHubTab>(initialTab);
@@ -189,7 +215,9 @@ export const WorldSystemsModal: React.FC<WorldSystemsModalProps> = ({
   const [socialInput, setSocialInput] = useState('');
   const [guildName, setGuildName] = useState('Astral Vanguard');
   const [guildJoined, setGuildJoined] = useState(true);
+  const [capturingTvAction, setCapturingTvAction] = useState<TvRemoteAction | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
+  const tvSectionRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setTab(initialTab);
@@ -198,6 +226,37 @@ export const WorldSystemsModal: React.FC<WorldSystemsModalProps> = ({
   useEffect(() => {
     setVendorFilter(initialVendor);
   }, [initialVendor]);
+
+  useEffect(() => {
+    if (tab === 'settings' && initialFocusTv) {
+      const t = window.setTimeout(() => {
+        tvSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+      return () => clearTimeout(t);
+    }
+  }, [tab, initialFocusTv]);
+
+  useEffect(() => {
+    if (!capturingTvAction) return;
+    const onCapture = (e: KeyboardEvent) => {
+      if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const norm = normalizeTvRemoteKey(e);
+      const base =
+        settings.tvBindings ?? createDefaultTvBindings(settings.tvRemotePreset ?? 'standard_5key');
+      onUpdateSettings({
+        ...settings,
+        tvBindings: { ...base, [capturingTvAction]: norm },
+      });
+      onNotify?.(
+        `Assigned ${TV_REMOTE_ACTION_LABELS[capturingTvAction]} → ${formatTvKeyLabel(norm)}`,
+      );
+      setCapturingTvAction(null);
+    };
+    window.addEventListener('keydown', onCapture, true);
+    return () => window.removeEventListener('keydown', onCapture, true);
+  }, [capturingTvAction, settings, onUpdateSettings, onNotify]);
 
   useEffect(() => {
     if (tab !== 'social') return;
@@ -1321,6 +1380,45 @@ export const WorldSystemsModal: React.FC<WorldSystemsModalProps> = ({
                     }
                   />
                 </label>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Foliage / Grass Density</span>
+                  <div className="flex gap-1">
+                    {(['low', 'medium', 'high'] as const).map((gd) => (
+                      <button
+                        key={gd}
+                        type="button"
+                        onClick={() => onUpdateSettings({ ...settings, grassDensity: gd })}
+                        className={`px-2 py-1 rounded border cursor-pointer capitalize ${
+                          (settings.grassDensity ?? 'high') === gd
+                            ? 'bg-emerald-500 text-[#07090f] border-emerald-400 font-bold'
+                            : 'bg-[#090d16] text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {gd}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <label className="flex items-center justify-between">
+                  <span className="text-slate-300">Combat Impact & Blood Sparks</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.bloodEffects ?? true}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, bloodEffects: e.target.checked })
+                    }
+                  />
+                </label>
+                <label className="flex items-center justify-between">
+                  <span className="text-slate-300">Camera Screen Shake</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.cameraShake ?? true}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, cameraShake: e.target.checked })
+                    }
+                  />
+                </label>
                 <label className="block">
                   <span className="text-slate-400">View Distance ({settings.viewDistance}m)</span>
                   <input
@@ -1351,15 +1449,55 @@ export const WorldSystemsModal: React.FC<WorldSystemsModalProps> = ({
                     className="w-full mt-1"
                   />
                 </label>
+                <label className="flex items-center justify-between">
+                  <span className="text-slate-300">Minimal HUD Mode (Cinematic View)</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.minimalHud ?? false}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, minimalHud: e.target.checked })
+                    }
+                  />
+                </label>
+                {onSetWeather && (
+                  <div>
+                    <span className="text-slate-400 block mb-1.5">
+                      Weather Atmosphere (Affects Survival Buffs & Debuffs)
+                    </span>
+                    <div className="grid grid-cols-5 gap-1">
+                      {(['clear', 'rain', 'thunderstorm', 'snow', 'aurora'] as WeatherType[]).map((w) => (
+                        <button
+                          key={w}
+                          type="button"
+                          onClick={() => onSetWeather(w)}
+                          className={`py-1.5 px-1 rounded capitalize text-[11px] font-medium cursor-pointer border ${
+                            currentWeather === w
+                              ? 'bg-[#38bdf8] text-[#07090f] border-[#38bdf8] font-bold'
+                              : 'bg-[#090d16] text-slate-300 border-slate-700'
+                          }`}
+                        >
+                          {w === 'thunderstorm' ? 'Storm' : w}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="celestial-surface rounded-lg p-4 space-y-4">
                 <h3 className="font-semibold text-sm text-[#38bdf8]">
-                  Install, HTML5 Export, Camera & Save Data
+                  Mobile, itch.io Publish, 2-Folder Pack (.zip) &amp; Camera
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <PWAInstallButton compact onFeedback={onNotify} />
                   <DownloadHtml5Button compact onFeedback={onNotify} />
+                  <DownloadItchBundleButton compact onFeedback={onNotify} />
+                  <DownloadSourceZipButton compact onFeedback={onNotify} />
+                  <DownloadSingleSrcButton compact onFeedback={onNotify} />
+                  <PWAInstallButton compact onFeedback={onNotify} />
+                  <ShareGameButton compact onFeedback={onNotify} />
+                </div>
+                <div className="rounded bg-[#090d16] border border-slate-800 px-3 py-2 text-[11px] text-slate-400 leading-relaxed">
+                  <strong className="text-rose-200">itch.io Publish (.zip)</strong> has <code className="text-slate-200">index.html</code> at root ready for itch.io HTML upload. <strong className="text-[#e8c468]">Main Game (.html)</strong> launches directly offline on Mobile &amp; PC. <strong className="text-emerald-300">Full Pack (.zip)</strong> holds strictly <code className="text-slate-200">src/</code> &amp; <code className="text-slate-200">assets/</code>.
                 </div>
 
                 <div className="flex items-center justify-between">
@@ -1379,6 +1517,16 @@ export const WorldSystemsModal: React.FC<WorldSystemsModalProps> = ({
                     <option value="first_person">First-Person Immersion</option>
                   </select>
                 </div>
+                <label className="flex items-center justify-between">
+                  <span className="text-slate-300">Third-Person Auto-Follow</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoFollowCamera ?? true}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, autoFollowCamera: e.target.checked })
+                    }
+                  />
+                </label>
                 <label className="block">
                   <span className="text-slate-400">
                     Camera Sensitivity ({settings.cameraSensitivity.toFixed(1)}x)
@@ -1433,6 +1581,35 @@ export const WorldSystemsModal: React.FC<WorldSystemsModalProps> = ({
                     className="w-full mt-1"
                   />
                 </label>
+                <label className="block">
+                  <span className="text-slate-400">
+                    Ambient Nature & River Volume ({Math.round((settings.ambientVolume ?? 0.55) * 100)}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={settings.ambientVolume ?? 0.55}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, ambientVolume: Number(e.target.value) })
+                    }
+                    className="w-full mt-1"
+                  />
+                </label>
+                {onRespawnVehicles && (
+                  <button
+                    type="button"
+                    onClick={onRespawnVehicles}
+                    className="w-full py-2 rounded bg-sky-900/60 hover:bg-sky-800 border border-sky-500/40 text-sky-200 font-semibold cursor-pointer"
+                  >
+                    Respawn All World Vehicles (Plaza & River Dock)
+                  </button>
+                )}
+                <div className="rounded bg-[#090d16] border border-slate-800 px-3 py-2 text-[11px] text-slate-400">
+                  Play Store / PWA Bundle Ready · AdMob App ID:{' '}
+                  <span className="font-mono-num text-slate-300">ca-app-pub-2644668055426386~4219224170</span>
+                </div>
                 <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-700/60">
                   <button
                     type="button"
@@ -1474,6 +1651,197 @@ export const WorldSystemsModal: React.FC<WorldSystemsModalProps> = ({
                       e.target.value = '';
                     }}
                   />
+                </div>
+              </div>
+
+              {/* Universal TV Mode & Adjustable Remote Button System */}
+              <div
+                ref={tvSectionRef}
+                data-testid="tv-remote-settings-panel"
+                className="md:col-span-2 celestial-surface rounded-lg p-4 space-y-4 border border-[#e8c468]/35"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-semibold text-sm text-[#e8c468]">
+                      TV Mode &amp; Universal TV Remote Control System
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Supports Samsung Tizen, LG webOS, Android/Google/Fire TV, Roku, Apple TV, and 0–9 numeric set-top remotes.
+                    </p>
+                  </div>
+                  <label className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#090d16] border border-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="tv-mode-checkbox"
+                      checked={Boolean(settings.tvMode)}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          ...settings,
+                          tvMode: e.target.checked,
+                          tvBindings:
+                            settings.tvBindings ??
+                            createDefaultTvBindings(settings.tvRemotePreset ?? 'standard_5key'),
+                        })
+                      }
+                    />
+                    <span className="font-semibold text-slate-100">
+                      {settings.tvMode ? 'TV Mode Enabled' : 'Enable TV Mode'}
+                    </span>
+                  </label>
+                </div>
+
+                {/* TV Remote Presets */}
+                <div className="space-y-1.5">
+                  <span className="text-slate-400 block">TV Remote Type Preset</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                    {(Object.keys(TV_REMOTE_PRESETS) as TvRemotePreset[]).map((presetId) => {
+                      const meta = TV_REMOTE_PRESETS[presetId];
+                      const active = (settings.tvRemotePreset ?? 'standard_5key') === presetId;
+                      return (
+                        <button
+                          key={presetId}
+                          type="button"
+                          onClick={() =>
+                            onUpdateSettings({
+                              ...settings,
+                              tvRemotePreset: presetId,
+                              tvBindings: createDefaultTvBindings(presetId),
+                            })
+                          }
+                          className={`p-2.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#e8c468]/15 border-[#e8c468] text-[#e8c468]'
+                              : 'bg-[#090d16] border-slate-700 text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          <div className="font-semibold text-xs">{meta.label}</div>
+                          <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">{meta.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Overscan Safe-Zone & D-Pad Turn Speed */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <label className="block">
+                    <span className="text-slate-400">
+                      TV Safe-Zone Overscan Padding ({settings.tvOverscanPadding ?? 14}px)
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={36}
+                      step={2}
+                      value={settings.tvOverscanPadding ?? 14}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          ...settings,
+                          tvOverscanPadding: Number(e.target.value),
+                        })
+                      }
+                      className="w-full mt-1"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-slate-400">
+                      D-Pad Camera Turn Speed ({(settings.tvDpadTurnSpeed ?? 1.0).toFixed(1)}x)
+                    </span>
+                    <input
+                      type="range"
+                      min={0.6}
+                      max={2.0}
+                      step={0.1}
+                      value={settings.tvDpadTurnSpeed ?? 1.0}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          ...settings,
+                          tvDpadTurnSpeed: Number(e.target.value),
+                        })
+                      }
+                      className="w-full mt-1"
+                    />
+                  </label>
+                </div>
+
+                {/* Adjustable 12-Action Remote Button Mapping Matrix */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-200">
+                      Adjustable Remote Button Mapping (Dropdown or Press Any Remote Key)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const preset = settings.tvRemotePreset ?? 'standard_5key';
+                        onUpdateSettings({
+                          ...settings,
+                          tvBindings: createDefaultTvBindings(preset),
+                        });
+                        onNotify?.('Reset TV remote bindings to preset defaults.');
+                      }}
+                      className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] cursor-pointer"
+                    >
+                      Reset Preset Defaults
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {(Object.keys(TV_REMOTE_ACTION_LABELS) as TvRemoteAction[]).map((action) => {
+                      const bindings =
+                        settings.tvBindings ??
+                        createDefaultTvBindings(settings.tvRemotePreset ?? 'standard_5key');
+                      const boundCode = bindings[action];
+                      const inChoices = TV_REMOTE_KEY_CHOICES.some((c) => c.code === boundCode);
+                      const isCapturing = capturingTvAction === action;
+                      return (
+                        <div
+                          key={action}
+                          className="flex items-center justify-between gap-2 rounded-lg bg-[#090d16] border border-slate-800 px-3 py-2"
+                        >
+                          <span className="text-[11px] font-medium text-slate-200 truncate">
+                            {TV_REMOTE_ACTION_LABELS[action]}
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <select
+                              aria-label={`Remote button for ${TV_REMOTE_ACTION_LABELS[action]}`}
+                              value={boundCode}
+                              onChange={(e) =>
+                                onUpdateSettings({
+                                  ...settings,
+                                  tvBindings: { ...bindings, [action]: e.target.value },
+                                })
+                              }
+                              className="px-2 py-1 rounded bg-[#111827] border border-slate-700 text-[11px] text-slate-100 max-w-[162px]"
+                            >
+                              {!inChoices && (
+                                <option value={boundCode}>{formatTvKeyLabel(boundCode)}</option>
+                              )}
+                              {TV_REMOTE_KEY_CHOICES.map((ch) => (
+                                <option key={ch.code} value={ch.code}>
+                                  {ch.label}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              data-tv-capturing={isCapturing ? 'true' : undefined}
+                              onClick={() =>
+                                setCapturingTvAction((prev) => (prev === action ? null : action))
+                              }
+                              className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                                isCapturing
+                                  ? 'bg-[#e8c468] text-[#07090f]'
+                                  : 'bg-sky-900/70 hover:bg-sky-800 text-sky-200 border border-sky-500/40'
+                              }`}
+                            >
+                              {isCapturing ? 'Press Key...' : 'Set Key'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             </div>

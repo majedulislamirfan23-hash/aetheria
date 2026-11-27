@@ -1,4 +1,4 @@
-import type { BiomeId, MountVehicleType } from './types';
+import type { BiomeId, MountVehicleType, SurfaceMaterial } from './types';
 
 export type CombatAudioMode = 'calm' | 'combat' | 'critical';
 
@@ -20,6 +20,8 @@ export interface AdaptiveAudioFrame {
   isFlying: boolean;
   mount: MountVehicleType;
   equippedArmorCount: number;
+  isRaining?: boolean;
+  nearWater?: boolean;
 }
 
 const BIOME_SCALES: Record<BiomeId, number[]> = {
@@ -35,6 +37,7 @@ class ProceduralAudio {
   private muted = false;
   private sfxVolume = 0.7;
   private musicVolume = 0.45;
+  private ambientVolume = 0.55;
 
   // Sequencer & Beat State
   private stepTimer = 0;
@@ -44,11 +47,15 @@ class ProceduralAudio {
   private currentMode: CombatAudioMode = 'calm';
   private justPulsed = false;
 
-  // Continuous Movement Audio Nodes (Wind/Fly & Vehicle Engine)
+  // Continuous Movement & Nature Audio Nodes
   private noiseBuffer: AudioBuffer | null = null;
   private windSource: AudioBufferSourceNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
   private windGain: GainNode | null = null;
+
+  private ambientSource: AudioBufferSourceNode | null = null;
+  private ambientFilter: BiquadFilterNode | null = null;
+  private ambientGain: GainNode | null = null;
 
   private engineOsc: OscillatorNode | null = null;
   private engineSubOsc: OscillatorNode | null = null;
@@ -110,6 +117,25 @@ class ProceduralAudio {
       this.windGain = gain;
     }
 
+    if (!this.ambientGain) {
+      const buf = this.ensureNoiseBuffer(ctx);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 650;
+      const gain = ctx.createGain();
+      gain.gain.value = 0.0001;
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      src.start();
+      this.ambientSource = src;
+      this.ambientFilter = filter;
+      this.ambientGain = gain;
+    }
+
     if (!this.engineGain) {
       const osc = ctx.createOscillator();
       osc.type = 'sawtooth';
@@ -135,13 +161,15 @@ class ProceduralAudio {
     }
   }
 
-  public setSettings(muted: boolean, sfxVolume: number, musicVolume: number) {
+  public setSettings(muted: boolean, sfxVolume: number, musicVolume: number, ambientVolume = 0.55) {
     this.muted = muted;
     this.sfxVolume = sfxVolume;
     this.musicVolume = musicVolume;
+    this.ambientVolume = ambientVolume;
     if (muted && this.ctx) {
       const now = this.ctx.currentTime;
       this.windGain?.gain.setTargetAtTime(0.0001, now, 0.05);
+      this.ambientGain?.gain.setTargetAtTime(0.0001, now, 0.05);
       this.engineGain?.gain.setTargetAtTime(0.0001, now, 0.05);
     }
   }
@@ -219,21 +247,57 @@ class ProceduralAudio {
     this.playTone(2150, 1620, 0.04, 'sine', 0.025 * k);
   }
 
-  public playFootstep(biome: BiomeId = 'verdant', isSprinting = false, armorCount = 0) {
+  public playFootstep(
+    surfaceOrBiome: SurfaceMaterial | BiomeId = 'grass',
+    isSprinting = false,
+    armorCount = 0,
+  ) {
     const sprintBoost = isSprinting ? 1.35 : 1.0;
-    if (biome === 'frostfall') {
-      this.playNoiseBurst(0.075, 1650, 'bandpass', 0.075 * sprintBoost, 2.2);
-      this.playTone(155, 80, 0.055, 'triangle', 0.05 * sprintBoost);
-    } else if (biome === 'ember' || biome === 'abyssal') {
-      this.playTone(175, 72, 0.06, 'triangle', 0.075 * sprintBoost);
-      this.playNoiseBurst(0.04, 900, 'highpass', 0.04 * sprintBoost, 1.4);
+    if (surfaceOrBiome === 'water') {
+      this.playNoiseBurst(0.14, 920, 'bandpass', 0.12 * sprintBoost, 0.9);
+      this.playTone(190, 95, 0.09, 'sine', 0.06 * sprintBoost);
+    } else if (surfaceOrBiome === 'snow' || surfaceOrBiome === 'ice' || surfaceOrBiome === 'frostfall') {
+      this.playNoiseBurst(0.08, 1750, 'bandpass', 0.085 * sprintBoost, 2.4);
+      this.playTone(155, 82, 0.055, 'triangle', 0.05 * sprintBoost);
+    } else if (surfaceOrBiome === 'wood') {
+      this.playTone(145, 76, 0.075, 'triangle', 0.095 * sprintBoost);
+      this.playTone(260, 120, 0.04, 'sine', 0.045 * sprintBoost);
+    } else if (surfaceOrBiome === 'stone' || surfaceOrBiome === 'ember' || surfaceOrBiome === 'abyssal') {
+      this.playTone(195, 78, 0.055, 'triangle', 0.08 * sprintBoost);
+      this.playNoiseBurst(0.04, 1150, 'highpass', 0.045 * sprintBoost, 1.5);
     } else {
-      this.playTone(125, 62, 0.065, 'triangle', 0.07 * sprintBoost);
-      this.playNoiseBurst(0.05, 580, 'lowpass', 0.045 * sprintBoost, 1.0);
+      // grass / dirt / verdant
+      this.playTone(125, 62, 0.065, 'triangle', 0.068 * sprintBoost);
+      this.playNoiseBurst(0.055, 580, 'lowpass', 0.05 * sprintBoost, 1.0);
     }
     if (armorCount > 0) {
-      this.playArmorClink(0.35 + armorCount * 0.16 + (isSprinting ? 0.25 : 0));
+      this.playArmorClink(0.32 + armorCount * 0.15 + (isSprinting ? 0.22 : 0));
     }
+  }
+
+  public playWaterSplash() {
+    this.playNoiseBurst(0.28, 740, 'bandpass', 0.18, 0.8);
+    this.playTone(220, 90, 0.18, 'sine', 0.1);
+  }
+
+  public playDoorCreak(opening = true) {
+    this.playTone(opening ? 140 : 185, opening ? 195 : 120, 0.24, 'triangle', 0.12);
+    this.playNoiseBurst(0.12, 420, 'lowpass', 0.06, 1.2);
+  }
+
+  public playVehicleDoor() {
+    this.playTone(125, 52, 0.09, 'triangle', 0.18);
+    setTimeout(() => this.playTone(260, 110, 0.06, 'sine', 0.1), 45);
+  }
+
+  public playHorn() {
+    this.playTone(392, 392, 0.22, 'sawtooth', 0.12);
+    this.playTone(493.88, 493.88, 0.22, 'sawtooth', 0.1);
+  }
+
+  public playRangedShot() {
+    this.playNoiseBurst(0.09, 1450, 'bandpass', 0.12, 1.6);
+    this.playTone(620, 180, 0.12, 'sawtooth', 0.11);
   }
 
   public playEquipGear(slotName?: string) {
@@ -358,30 +422,56 @@ class ProceduralAudio {
     const ctx = this.ensureContext();
     if (!ctx) return;
 
-    // 1. Update continuous movement soundscapes (Flying wind / Driving engine / Gallop)
+    // 1. Update continuous movement & environmental nature soundscapes
     this.ensureMovementLoops(ctx);
     const now = ctx.currentTime;
+    const isJet = frame.mount === 'storm_jet';
     const windTarget =
-      frame.isFlying && frame.speed > 1.5
-        ? Math.min(0.14, (frame.speed / 28) * 0.14) * this.sfxVolume
+      (frame.isFlying && frame.speed > 1.5) || isJet
+        ? Math.min(0.16, ((frame.speed + (isJet ? 5 : 0)) / 32) * 0.15) * this.sfxVolume
         : 0.0001;
     if (this.windGain && this.windFilter) {
       this.windGain.gain.setTargetAtTime(Math.max(0.0001, windTarget), now, 0.08);
-      this.windFilter.frequency.setTargetAtTime(360 + Math.min(1800, frame.speed * 58), now, 0.08);
+      this.windFilter.frequency.setTargetAtTime(360 + Math.min(2100, frame.speed * 58), now, 0.08);
+    }
+
+    // Continuous Ambient Weather / River / Wind bed
+    if (this.ambientGain && this.ambientFilter) {
+      const baseNature = frame.isRaining ? 0.085 : frame.nearWater ? 0.055 : 0.022;
+      const ambLevel = Math.max(0.0001, baseNature * this.ambientVolume);
+      const ambFreq = frame.isRaining ? 1450 : frame.nearWater ? 620 : 320;
+      this.ambientGain.gain.setTargetAtTime(ambLevel, now, 0.25);
+      this.ambientFilter.frequency.setTargetAtTime(ambFreq, now, 0.25);
     }
 
     const isVehicleEngine =
-      frame.mount === 'omega_m4_coupe' || frame.mount === 'astral_skiff';
+      frame.mount === 'omega_m4_coupe' ||
+      frame.mount === 'omega_suv_4x4' ||
+      frame.mount === 'aether_moto' ||
+      frame.mount === 'storm_jet' ||
+      frame.mount === 'wave_speedboat' ||
+      frame.mount === 'astral_skiff';
     if (this.engineGain && this.engineOsc && this.engineSubOsc && this.engineFilter) {
       if (isVehicleEngine) {
-        const rpmRatio = Math.min(1, frame.speed / 26);
-        const baseFreq = frame.mount === 'omega_m4_coupe' ? 56 + rpmRatio * 96 : 82 + rpmRatio * 65;
-        this.engineOsc.type = frame.mount === 'omega_m4_coupe' ? 'sawtooth' : 'sine';
+        const absSpd = Math.abs(frame.speed);
+        const rpmRatio = Math.min(1, absSpd / 32);
+        const baseFreq =
+          frame.mount === 'storm_jet'
+            ? 145 + rpmRatio * 180
+            : frame.mount === 'aether_moto'
+            ? 74 + rpmRatio * 135
+            : frame.mount === 'omega_suv_4x4'
+            ? 46 + rpmRatio * 74
+            : frame.mount === 'omega_m4_coupe'
+            ? 56 + rpmRatio * 108
+            : 78 + rpmRatio * 70;
+        this.engineOsc.type =
+          frame.mount === 'wave_speedboat' || frame.mount === 'astral_skiff' ? 'triangle' : 'sawtooth';
         this.engineOsc.frequency.setTargetAtTime(baseFreq, now, 0.06);
         this.engineSubOsc.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.06);
-        this.engineFilter.frequency.setTargetAtTime(190 + rpmRatio * 680, now, 0.06);
+        this.engineFilter.frequency.setTargetAtTime(190 + rpmRatio * 840, now, 0.06);
         this.engineGain.gain.setTargetAtTime(
-          Math.max(0.0001, (0.045 + rpmRatio * 0.07) * this.sfxVolume),
+          Math.max(0.0001, (0.04 + rpmRatio * 0.075) * this.sfxVolume),
           now,
           0.08,
         );

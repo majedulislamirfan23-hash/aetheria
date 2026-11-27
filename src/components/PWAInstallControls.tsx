@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Download, MonitorSmartphone, WifiOff } from 'lucide-react';
+import { Download, FileArchive, FileCode2, Globe2, MonitorSmartphone, Share2, WifiOff } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
 export const PWAInstallButton: React.FC<{
@@ -59,7 +59,7 @@ export const DownloadHtml5Button: React.FC<{
   const handleDownload = async () => {
     if (downloading) return;
     setDownloading(true);
-    onFeedback?.('Preparing standalone HTML5 bundle...');
+    onFeedback?.('Preparing standalone HTML5 main game file...');
     try {
       const res = await fetch('/api/download/html5');
       if (!res.ok) {
@@ -74,7 +74,7 @@ export const DownloadHtml5Button: React.FC<{
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      onFeedback?.('Downloaded Aetheria-Project-Omega-HTML5.html!');
+      onFeedback?.('Downloaded main game file (Aetheria-Project-Omega-HTML5.html) — open in Mobile/PC browser!');
     } catch {
       onFeedback?.('HTML5 export unavailable offline — connect to server to generate the bundle.');
     } finally {
@@ -92,7 +92,186 @@ export const DownloadHtml5Button: React.FC<{
       }`}
     >
       <Download className="w-3.5 h-3.5 shrink-0" />
-      <span>{downloading ? 'Bundling HTML5...' : 'Download HTML5 (.html)'}</span>
+      <span>{downloading ? 'Bundling Game...' : 'Main Game (.html · Mobile)'}</span>
+    </button>
+  );
+};
+
+export const DownloadItchBundleButton: React.FC<{
+  compact?: boolean;
+  onFeedback?: (msg: string) => void;
+}> = ({ compact = false, onFeedback }) => {
+  const [downloading, setDownloading] = useState(false);
+
+  const handleDownloadItch = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    onFeedback?.('Packaging itch.io HTML5 ZIP (index.html at root)...');
+    try {
+      const res = await fetch('/api/download/itch');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'Aetheria-Project-Omega-itch-io.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onFeedback?.('Downloaded Aetheria-Project-Omega-itch-io.zip — upload directly on itch.io as HTML game!');
+    } catch {
+      onFeedback?.('itch.io ZIP export requires active server connection.');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      disabled={downloading}
+      onClick={handleDownloadItch}
+      className={`flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-950/60 hover:bg-rose-900/75 text-rose-200 font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+        compact ? 'px-3 py-2 text-xs w-full' : 'px-3.5 py-2.5 text-xs w-full'
+      }`}
+    >
+      <Globe2 className="w-3.5 h-3.5 shrink-0" />
+      <span>{downloading ? 'Packing itch.io...' : 'itch.io Publish (.zip)'}</span>
+    </button>
+  );
+};
+
+export const DownloadSourceZipButton: React.FC<{
+  compact?: boolean;
+  onFeedback?: (msg: string) => void;
+}> = ({ compact = false, onFeedback }) => {
+  const [downloading, setDownloading] = useState(false);
+
+  const handleDownloadSource = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    onFeedback?.('Packing 2-Folder Kit (src/ + assets/) for Mobile & Windows...');
+    try {
+      const res = await fetch('/api/download/source');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'Aetheria-Project-Omega-Mobile-Windows-2Folder.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onFeedback?.('Downloaded 2-Folder Pack (src/ coding + assets/ game for Mobile & Windows)!');
+    } catch {
+      onFeedback?.('2-Folder Pack download requires active server connection.');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      disabled={downloading}
+      onClick={handleDownloadSource}
+      className={`flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-200 font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+        compact ? 'px-3 py-2 text-xs w-full' : 'px-3.5 py-2.5 text-xs w-full'
+      }`}
+    >
+      <FileArchive className="w-3.5 h-3.5 shrink-0" />
+      <span>{downloading ? 'Packing 2 Folders...' : 'Full Pack (.zip · src + assets)'}</span>
+    </button>
+  );
+};
+
+export const DownloadSingleSrcButton: React.FC<{
+  compact?: boolean;
+  onFeedback?: (msg: string) => void;
+}> = ({ compact = false, onFeedback }) => {
+  const [downloading, setDownloading] = useState(false);
+
+  const handleDownloadSingle = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    onFeedback?.('Preparing single-file coding & modding bundle...');
+    try {
+      const res = await fetch('/api/download/src-single');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'Aetheria-Project-Omega-All-Coding-OneFile.txt';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onFeedback?.('Downloaded All-in-One Coding & Modding file!');
+    } catch {
+      onFeedback?.('Single-file source download requires active server connection.');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      disabled={downloading}
+      onClick={handleDownloadSingle}
+      className={`flex items-center justify-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-950/55 hover:bg-cyan-900/70 text-cyan-200 font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+        compact ? 'px-3 py-2 text-xs w-full' : 'px-3.5 py-2.5 text-xs w-full'
+      }`}
+    >
+      <FileCode2 className="w-3.5 h-3.5 shrink-0" />
+      <span>{downloading ? 'Exporting Code...' : 'One-File Code & Mod (.txt)'}</span>
+    </button>
+  );
+};
+
+export const ShareGameButton: React.FC<{
+  compact?: boolean;
+  onFeedback?: (msg: string) => void;
+}> = ({ compact = false, onFeedback }) => {
+  const handleShare = async () => {
+    const shareUrl = window.location.origin + window.location.pathname;
+    const shareData = {
+      title: 'Aetheria: Project Omega — REIXARO STUDIO',
+      text: 'Play Aetheria: Project Omega — 3D Open-World Survival & Anime Cultivation RPG by REIXARO STUDIO!',
+      url: shareUrl,
+    };
+
+    try {
+      if (navigator.share) {
+        await navigator.share(shareData);
+        onFeedback?.('Shared Aetheria: Project Omega!');
+        return;
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      onFeedback?.('Game link copied to clipboard — share it with players & publishers!');
+    } catch {
+      onFeedback?.(`Share link: ${shareUrl}`);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleShare}
+      className={`flex items-center justify-center gap-1.5 rounded-lg border border-violet-500/45 bg-violet-950/60 hover:bg-violet-900/70 text-violet-200 font-medium transition-colors cursor-pointer ${
+        compact ? 'px-3 py-2 text-xs w-full' : 'px-3.5 py-2.5 text-xs w-full'
+      }`}
+    >
+      <Share2 className="w-3.5 h-3.5 shrink-0" />
+      <span>Share Game</span>
     </button>
   );
 };
